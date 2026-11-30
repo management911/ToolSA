@@ -1,0 +1,6 @@
+{
+  "name": "toolsSA",
+  "description": "تطبيق متكامل لتعديل وتخصيص ملفات الروم (ROM)، وحقن ملفات الروت، وتعديل صلاحيات الملفات، وحزمها في ملفات مضغوطة قابلة للتفليش.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
