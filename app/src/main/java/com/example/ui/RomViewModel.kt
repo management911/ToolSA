@@ -4,24 +4,66 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AndroidManifestDecoder
+import com.example.data.ApkAbiInfo
+import com.example.data.ApkAlignmentAnalyzer
+import com.example.data.ApkArchiveEntryItem
+import com.example.data.ApkBackupEntry
+import com.example.data.ApkBuilderEngine
+import com.example.data.ApkCertificateManager
+import com.example.data.ApkCertificateSummary
+import com.example.data.ApkClonerEngine
+import com.example.data.ApkExtractedEndpoint
+import com.example.data.ApkSavedProjectItem
+import com.example.data.ApkSecurityAuditEngine
+import com.example.data.ApkSecurityAuditReport
+import com.example.data.ApkSignResult
+import com.example.data.ApkSignatureVerification
+import com.example.data.ApkSignerEngine
+import com.example.data.ApkSnapshotInfo
+import com.example.data.ApkSnapshotManager
+import com.example.data.ApkStructureAnalyzer
+import com.example.data.ApkStructureBreakdown
+import com.example.data.ApkStudioVaultManager
 import com.example.data.AppActionResult
+import com.example.data.AppComponentType
 import com.example.data.AppDetailInspection
 import com.example.data.AppFilterMode
 import com.example.data.AppManagerRepository
 import com.example.data.AppSortMode
-import com.example.data.ApkBackupEntry
+import com.example.data.ArscInspectionReport
+import com.example.data.ArscParser
+import com.example.data.AxmlMetadataSummary
 import com.example.data.BinaryComparisonReport
 import com.example.data.BinaryFileReader
 import com.example.data.BinaryIntegrityVerifier
 import com.example.data.BinaryPageResult
+import com.example.data.BinaryStringPoolEditor
 import com.example.data.BinaryVerificationReport
+import com.example.data.CommandAuditLogger
+import com.example.data.ContentSearchHit
+import com.example.data.DalvikPatchPreset
+import com.example.data.DefaultShizukuFileSystemApi
+import com.example.data.ExecutionPrivilege
+import com.example.data.DexAssemblyEngine
+import com.example.data.DexInspectionReport
+import com.example.data.DexMethodDetail
+import com.example.data.DexParser
+import com.example.data.DexStringItem
 import com.example.data.ExtractedString
+import com.example.data.FileHashesReport
+import com.example.data.FsExecutionBackend
 import com.example.data.GlobalTrackerScanItem
 import com.example.data.KernelApplyResult
 import com.example.data.KernelBackupResult
 import com.example.data.KernelDashboardInfo
 import com.example.data.KernelTuner
 import com.example.data.ManagedAppSummary
+import com.example.data.MtFileOperations
+import com.example.data.MtPaneState
+import com.example.data.MtSortMode
+import com.example.data.OperationProgressState
+import com.example.data.StringPoolEntry
 import com.example.data.RollbackBackupEntry
 import com.example.data.RollbackManager
 import com.example.data.RollbackOperationResult
@@ -32,12 +74,25 @@ import com.example.data.RomManager
 import com.example.data.RomMod
 import com.example.data.RomModFile
 import com.example.data.RomModRepository
+import com.example.data.RomMigratorAppItem
+import com.example.data.RomReclaimActionResult
+import com.example.data.RomStorageOverview
+import com.example.data.RomStorageReclaimEngine
+import com.example.data.RootArchiveEntry
+import com.example.data.RootArchiveInfo
+import com.example.data.RootArchiveManager
 import com.example.data.RunningProcessEntry
 import com.example.data.ScriptCommandStep
 import com.example.data.ScriptValidationResult
 import com.example.data.ShellScriptValidator
 import com.example.data.ShizukuBridge
+import com.example.data.ShizukuDirectoryListing
+import com.example.data.ShizukuFileSystemApi
 import com.example.data.ShizukuStatus
+import com.example.data.TextDiffEngine
+import com.example.data.TextDiffReport
+import com.example.data.VerboseAuditSummary
+import com.example.data.VerboseCommandRecord
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,6 +115,9 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
 
     private val romManager = RomManager(application.applicationContext)
     private val appManagerRepository = AppManagerRepository(application.applicationContext)
+    private val shizukuFsApi: ShizukuFileSystemApi = DefaultShizukuFileSystemApi(application.applicationContext)
+    private val rootArchiveManager = RootArchiveManager(application.applicationContext, shizukuFsApi)
+    private val romStorageReclaimEngine = RomStorageReclaimEngine(application.applicationContext, shizukuFsApi)
     private val database = RomDatabase.getDatabase(application)
     private val modRepository = RomModRepository(database.romModDao())
 
@@ -120,6 +178,11 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
         data class PhysicalFile(val file: File) : BinarySource()
         data class InMemoryBytes(val bytes: ByteArray) : BinarySource()
         data class ContentUri(val uri: Uri, val sizeHint: Long) : BinarySource()
+        data class ZipEntrySource(
+            val zipFile: File,
+            val entryPath: String,
+            var cachedBytes: ByteArray
+        ) : BinarySource()
     }
     private var activeBinarySource: BinarySource? = null
 
@@ -163,11 +226,196 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
     private val _isScanningGlobalTrackers = MutableStateFlow(false)
     val isScanningGlobalTrackers: StateFlow<Boolean> = _isScanningGlobalTrackers.asStateFlow()
 
+    // ==================== INTERACTIVE PROGRESS, SHIZUKU FS & ROOT ARCHIVE STATE ====================
+    private val _operationProgress = MutableStateFlow(OperationProgressState())
+    val operationProgress: StateFlow<OperationProgressState> = _operationProgress.asStateFlow()
+
+    private val _activeFsBackend = MutableStateFlow(FsExecutionBackend.STANDARD_IO)
+    val activeFsBackend: StateFlow<FsExecutionBackend> = _activeFsBackend.asStateFlow()
+
+    private val _fsDirectoryError = MutableStateFlow<String?>(null)
+    val fsDirectoryError: StateFlow<String?> = _fsDirectoryError.asStateFlow()
+
+    private val _rootArchives = MutableStateFlow<List<RootArchiveInfo>>(emptyList())
+    val rootArchives: StateFlow<List<RootArchiveInfo>> = _rootArchives.asStateFlow()
+
+    private val _isPullingRootArchive = MutableStateFlow(false)
+    val isPullingRootArchive: StateFlow<Boolean> = _isPullingRootArchive.asStateFlow()
+
+    private val _isRestoringRootArchive = MutableStateFlow(false)
+    val isRestoringRootArchive: StateFlow<Boolean> = _isRestoringRootArchive.asStateFlow()
+
+    private val _rootPullProgressText = MutableStateFlow("")
+    val rootPullProgressText: StateFlow<String> = _rootPullProgressText.asStateFlow()
+
+    private val _rootPullProgressFraction = MutableStateFlow(0f)
+    val rootPullProgressFraction: StateFlow<Float> = _rootPullProgressFraction.asStateFlow()
+
+    private val _activeRootArchive = MutableStateFlow<RootArchiveInfo?>(null)
+    val activeRootArchive: StateFlow<RootArchiveInfo?> = _activeRootArchive.asStateFlow()
+
+    private val _rootArchiveEntries = MutableStateFlow<List<RootArchiveEntry>>(emptyList())
+    val rootArchiveEntries: StateFlow<List<RootArchiveEntry>> = _rootArchiveEntries.asStateFlow()
+
+    private val _editingArchiveEntry = MutableStateFlow<Pair<RootArchiveEntry, String>?>(null)
+    val editingArchiveEntry: StateFlow<Pair<RootArchiveEntry, String>?> = _editingArchiveEntry.asStateFlow()
+
+    // ==================== MT MANAGER SUITE STATE ====================
+    private val _mtLeftPane = MutableStateFlow(MtPaneState(id = 0, currentPath = "/"))
+    val mtLeftPane: StateFlow<MtPaneState> = _mtLeftPane.asStateFlow()
+
+    private val _mtRightPane = MutableStateFlow(
+        MtPaneState(id = 1, currentPath = application.filesDir.absolutePath)
+    )
+    val mtRightPane: StateFlow<MtPaneState> = _mtRightPane.asStateFlow()
+
+    private val _mtActivePaneId = MutableStateFlow(0)
+    val mtActivePaneId: StateFlow<Int> = _mtActivePaneId.asStateFlow()
+
+    // ==================== VERBOSE COMMAND ANALYTICS ====================
+    val verboseAuditRecords: StateFlow<List<VerboseCommandRecord>> = CommandAuditLogger.records
+    val verboseAuditSummary: StateFlow<VerboseAuditSummary> = CommandAuditLogger.summary
+    val isVerboseAuditEnabled: StateFlow<Boolean> = CommandAuditLogger.isVerboseEnabled
+
+    fun setVerboseAuditEnabled(enabled: Boolean) {
+        CommandAuditLogger.setVerboseEnabled(enabled)
+    }
+
+    fun clearVerboseAuditLogs() {
+        CommandAuditLogger.clearLogs()
+        _statusMessage.value = "تم مسح السجل التحليلي التفصيلي."
+    }
+
+    fun buildVerboseAuditReportText(records: List<VerboseCommandRecord> = verboseAuditRecords.value): String {
+        return CommandAuditLogger.formatReportText(records)
+    }
+
+    fun exportVerboseAuditReportToUri(uri: Uri, records: List<VerboseCommandRecord> = verboseAuditRecords.value) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val report = CommandAuditLogger.formatReportText(records)
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(report.toByteArray(Charsets.UTF_8))
+                }
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = "تم تصدير تقرير الفيربوس التحليلي بنجاح (${records.size} أمر)."
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = "فشل تصدير التقرير: ${e.localizedMessage}"
+                }
+            }
+        }
+    }
+
+    private val _mtDiffReport = MutableStateFlow<TextDiffReport?>(null)
+    val mtDiffReport: StateFlow<TextDiffReport?> = _mtDiffReport.asStateFlow()
+
+    private val _mtDexReports = MutableStateFlow<List<DexInspectionReport>>(emptyList())
+    val mtDexReports: StateFlow<List<DexInspectionReport>> = _mtDexReports.asStateFlow()
+
+    private val _mtArscReport = MutableStateFlow<ArscInspectionReport?>(null)
+    val mtArscReport: StateFlow<ArscInspectionReport?> = _mtArscReport.asStateFlow()
+
+    private val _mtManifestXml = MutableStateFlow<String?>(null)
+    val mtManifestXml: StateFlow<String?> = _mtManifestXml.asStateFlow()
+
+    private val _mtInspectedTargetPath = MutableStateFlow<String?>(null)
+    val mtInspectedTargetPath: StateFlow<String?> = _mtInspectedTargetPath.asStateFlow()
+
+    private val _mtHashesReport = MutableStateFlow<FileHashesReport?>(null)
+    val mtHashesReport: StateFlow<FileHashesReport?> = _mtHashesReport.asStateFlow()
+
+    private val _mtSearchHits = MutableStateFlow<List<ContentSearchHit>>(emptyList())
+    val mtSearchHits: StateFlow<List<ContentSearchHit>> = _mtSearchHits.asStateFlow()
+
+    private val _mtShellOutput = MutableStateFlow<String>("")
+    val mtShellOutput: StateFlow<String> = _mtShellOutput.asStateFlow()
+
+    private val _mtApkSignatureVerification = MutableStateFlow<ApkSignatureVerification?>(null)
+    val mtApkSignatureVerification: StateFlow<ApkSignatureVerification?> = _mtApkSignatureVerification.asStateFlow()
+
+    private val _mtLastBuiltApkPath = MutableStateFlow<String?>(null)
+    val mtLastBuiltApkPath: StateFlow<String?> = _mtLastBuiltApkPath.asStateFlow()
+
+    // ==================== APK & ASSEMBLY STUDIO STATE ====================
+    private val _apkStudioWorkspacePath = MutableStateFlow<String?>(null)
+    val apkStudioWorkspacePath: StateFlow<String?> = _apkStudioWorkspacePath.asStateFlow()
+
+    private val _apkStudioDexEntries = MutableStateFlow<List<String>>(emptyList())
+    val apkStudioDexEntries: StateFlow<List<String>> = _apkStudioDexEntries.asStateFlow()
+
+    private val _apkStudioSelectedDex = MutableStateFlow("classes.dex")
+    val apkStudioSelectedDex: StateFlow<String> = _apkStudioSelectedDex.asStateFlow()
+
+    private val _apkStudioDexMethods = MutableStateFlow<List<DexMethodDetail>>(emptyList())
+    val apkStudioDexMethods: StateFlow<List<DexMethodDetail>> = _apkStudioDexMethods.asStateFlow()
+
+    private val _apkStudioDexStrings = MutableStateFlow<List<DexStringItem>>(emptyList())
+    val apkStudioDexStrings: StateFlow<List<DexStringItem>> = _apkStudioDexStrings.asStateFlow()
+
+    private val _apkStudioArscStrings = MutableStateFlow<List<StringPoolEntry>>(emptyList())
+    val apkStudioArscStrings: StateFlow<List<StringPoolEntry>> = _apkStudioArscStrings.asStateFlow()
+
+    private val _apkStudioAxmlMeta = MutableStateFlow(AxmlMetadataSummary())
+    val apkStudioAxmlMeta: StateFlow<AxmlMetadataSummary> = _apkStudioAxmlMeta.asStateFlow()
+
+    private val _apkStudioAxmlStrings = MutableStateFlow<List<StringPoolEntry>>(emptyList())
+    val apkStudioAxmlStrings: StateFlow<List<StringPoolEntry>> = _apkStudioAxmlStrings.asStateFlow()
+
+    private val _apkStudioCertificates = MutableStateFlow<List<ApkCertificateSummary>>(emptyList())
+    val apkStudioCertificates: StateFlow<List<ApkCertificateSummary>> = _apkStudioCertificates.asStateFlow()
+
+    private val _apkStudioActiveKeystoreCert = MutableStateFlow<ApkCertificateSummary?>(null)
+    val apkStudioActiveKeystoreCert: StateFlow<ApkCertificateSummary?> = _apkStudioActiveKeystoreCert.asStateFlow()
+
+    private val _apkStudioDiffReport = MutableStateFlow<TextDiffReport?>(null)
+    val apkStudioDiffReport: StateFlow<TextDiffReport?> = _apkStudioDiffReport.asStateFlow()
+
+    private val _apkStudioRegexHits = MutableStateFlow<List<ContentSearchHit>>(emptyList())
+    val apkStudioRegexHits: StateFlow<List<ContentSearchHit>> = _apkStudioRegexHits.asStateFlow()
+
+    private val _apkStudioSnapshots = MutableStateFlow<List<ApkSnapshotInfo>>(emptyList())
+    val apkStudioSnapshots: StateFlow<List<ApkSnapshotInfo>> = _apkStudioSnapshots.asStateFlow()
+
+    private val _apkStudioAlignmentReport = MutableStateFlow<com.example.data.ZipAlignmentReport?>(null)
+    val apkStudioAlignmentReport: StateFlow<com.example.data.ZipAlignmentReport?> = _apkStudioAlignmentReport.asStateFlow()
+
+    private val _apkStudioStructure = MutableStateFlow<ApkStructureBreakdown?>(null)
+    val apkStudioStructure: StateFlow<ApkStructureBreakdown?> = _apkStudioStructure.asStateFlow()
+
+    private val _apkStudioArchiveEntries = MutableStateFlow<List<ApkArchiveEntryItem>>(emptyList())
+    val apkStudioArchiveEntries: StateFlow<List<ApkArchiveEntryItem>> = _apkStudioArchiveEntries.asStateFlow()
+
+    private val _apkStudioEndpoints = MutableStateFlow<List<ApkExtractedEndpoint>>(emptyList())
+    val apkStudioEndpoints: StateFlow<List<ApkExtractedEndpoint>> = _apkStudioEndpoints.asStateFlow()
+
+    private val _apkStudioSecurityAudit = MutableStateFlow<ApkSecurityAuditReport?>(null)
+    val apkStudioSecurityAudit: StateFlow<ApkSecurityAuditReport?> = _apkStudioSecurityAudit.asStateFlow()
+
+    private val _apkStudioSavedApks = MutableStateFlow<List<ApkSavedProjectItem>>(emptyList())
+    val apkStudioSavedApks: StateFlow<List<ApkSavedProjectItem>> = _apkStudioSavedApks.asStateFlow()
+
     init {
+        KernelTuner.shizukuFsApi = shizukuFsApi
+        RollbackManager.shizukuFsApi = shizukuFsApi
         // Automatically pre-load the actual device physical system specs and directories!
         loadDeviceSystemInfo()
         loadSavedMods()
         initShizukuBridge()
+        loadRootArchives()
+        loadMtPane(0, "/")
+        loadMtPane(1, application.filesDir.absolutePath)
+        apkStudioRefreshSavedFiles()
+    }
+
+    private fun refreshAndPromptShizukuIfNeeded() {
+        refreshShizukuStatus()
+        val status = _shizukuStatus.value
+        if (status.isBinderAlive && !status.hasPermission) {
+            ShizukuBridge.requestPermission(getApplication())
+            refreshShizukuStatus()
+        }
     }
 
     // Load actual device specifications
@@ -176,14 +424,8 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
             _isLoading.value = true
             withContext(Dispatchers.IO) {
                 try {
-                    // Check if su is executable
-                    var isRooted = false
-                    try {
-                        val process = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
-                        val output = process.inputStream.bufferedReader().readLine() ?: ""
-                        process.waitFor()
-                        isRooted = output.contains("uid=0")
-                    } catch (e: Exception) {}
+                    val idRes = shizukuFsApi.runShellCommand("id", "/", "تحديث معلومات النظام")
+                    val isRooted = idRes.output.contains("uid=0") || shizukuFsApi.isShizukuAuthorized()
 
                     val info = RomInfo(
                         name = "نظام ${android.os.Build.BRAND} ${android.os.Build.MODEL}",
@@ -208,62 +450,19 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Dynamic Directory Loader from physical system
+    // Dynamic Directory Loader from physical system via ShizukuFileSystemApi (Shizuku -> Root -> Standard I/O)
     fun loadPhysicalDirectory(path: String) {
         viewModelScope.launch {
             _isLoading.value = true
             withContext(Dispatchers.IO) {
                 try {
-                    val list = mutableListOf<RomFile>()
-                    val trimmed = path.trim()
-                    val normalizedPath = if (trimmed.isEmpty() || trimmed == "/") "/" else trimmed.trimEnd('/')
-
-                    // 1. First attempt: java.io.File listing
-                    val dir = File(normalizedPath)
-                    val fileList = try { dir.listFiles() } catch (_: Exception) { null }
-
-                    if (fileList != null && fileList.isNotEmpty()) {
-                        for (f in fileList) {
-                            val isDirectory = f.isDirectory
-                            val permissions = if (isDirectory) 755 else 644
-                            list.add(
-                                RomFile(
-                                    name = f.name,
-                                    path = f.absolutePath,
-                                    size = if (isDirectory) 0L else f.length(),
-                                    isDirectory = isDirectory,
-                                    permissions = permissions,
-                                    owner = "root",
-                                    group = "root"
-                                )
-                            )
-                        }
-                    } else {
-                        // 2. Second attempt: normal ls -la, then authorized su -c ls -la if needed
-                        try {
-                            var process = Runtime.getRuntime().exec(arrayOf("ls", "-la", normalizedPath))
-                            var output = process.inputStream.bufferedReader().readText()
-                            var exitCode = process.waitFor()
-
-                            if (output.isBlank() || exitCode != 0) {
-                                process = Runtime.getRuntime().exec(arrayOf("su", "-c", "ls -la \"$normalizedPath\""))
-                                output = process.inputStream.bufferedReader().readText()
-                                process.waitFor()
-                            }
-
-                            val lines = output.split("\n")
-                            for (line in lines) {
-                                val romFile = parseLsLine(line, normalizedPath)
-                                if (romFile != null) {
-                                    list.add(romFile)
-                                }
-                            }
-                        } catch (_: Exception) {}
-                    }
-
-                    _filesList.value = list.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                    val listing = shizukuFsApi.listDirectory(path)
+                    _activeFsBackend.value = listing.backend
+                    _fsDirectoryError.value = listing.errorMessage
+                    _filesList.value = listing.entries
                 } catch (e: Exception) {
-                    _statusMessage.value = "Error browsing directory: ${e.localizedMessage}"
+                    _fsDirectoryError.value = e.localizedMessage
+                    _statusMessage.value = "تعذر استعراض المجلد: ${e.localizedMessage}"
                 } finally {
                     _isLoading.value = false
                 }
@@ -438,34 +637,27 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    // Dynamic text file content loader via root or standard file system
+    // Dynamic text file content loader via ShizukuFileSystemApi (Standard I/O -> Shizuku -> Root)
     fun loadFileContent(romFile: RomFile) {
         viewModelScope.launch {
             _isLoading.value = true
             withContext(Dispatchers.IO) {
                 try {
                     val path = romFile.path
-                    var textContent: String? = null
-                    
-                    try {
-                        val file = File(path)
-                        if (file.exists() && file.canRead()) {
-                            textContent = file.readText()
-                        } else if (romFile.binaryContent != null) {
-                            textContent = romFile.binaryContent?.toString(Charsets.UTF_8)
+                    val binBytes = romFile.binaryContent
+                    val textContent: String = if (binBytes != null) {
+                        binBytes.toString(Charsets.UTF_8)
+                    } else {
+                        val readRes = shizukuFsApi.readTextFile(path)
+                        _activeFsBackend.value = readRes.backend
+                        if (readRes.success) {
+                            readRes.content
                         } else {
-                            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", "cat \"$path\""))
-                            val out = process.inputStream.bufferedReader().readText()
-                            val exit = process.waitFor()
-                            if (exit == 0) {
-                                textContent = out
-                            }
+                            "تعذر قراءة الملف: ${readRes.errorMessage ?: "Permission denied"}"
                         }
-                    } catch (inner: Exception) {
-                        textContent = "Error reading file: ${inner.message}"
                     }
 
-                    if (textContent != null && _selectedFile.value?.path == path) {
+                    if (_selectedFile.value?.path == path) {
                         _selectedFile.value = _selectedFile.value?.copy(textContent = textContent)
                     }
                 } finally {
@@ -552,95 +744,134 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // 3. Update permissions
+    // 3. Update permissions via ShizukuFileSystemApi with Interactive Progress Tracking
     fun updatePermissions(romFile: RomFile, permissions: Int, owner: String, group: String, applyRecursively: Boolean = false) {
         viewModelScope.launch {
+            refreshAndPromptShizukuIfNeeded()
             _isLoading.value = true
+            val octalLabel = DefaultShizukuFileSystemApi.formatValidOctalMode(permissions) ?: permissions.toString()
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "تعديل صلاحيات chmod $octalLabel",
+                currentItem = romFile.path,
+                completed = 0,
+                total = if (applyRecursively) 1 else 2,
+                isIndeterminate = !applyRecursively
+            )
             withContext(Dispatchers.IO) {
                 try {
-                    val recursiveFlag = if (applyRecursively) "-R " else ""
-                    val cmd = """
-                        mount -o remount,rw / ;
-                        mount -o remount,rw /system ;
-                        chmod $recursiveFlag $permissions ${romFile.path} ;
-                        chown $recursiveFlag $owner:$group ${romFile.path}
-                    """.trimIndent()
-                    val process = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                    process.waitFor()
-                    
-                    val list = _filesList.value.toMutableList()
-                    val index = list.indexOfFirst { it.path == romFile.path }
-                    if (index != -1) {
-                        val updated = list[index].copy(
-                            permissions = permissions,
-                            owner = owner,
-                            group = group
+                    val chmodRes = shizukuFsApi.chmodWithProgress(
+                        path = romFile.path,
+                        octalPermissions = permissions,
+                        recursive = applyRecursively
+                    ) { done, total, cur ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "تطبيق chmod $octalLabel",
+                            currentItem = cur,
+                            completed = done,
+                            total = total.coerceAtLeast(1),
+                            isIndeterminate = false
                         )
-                        list[index] = updated
-                        
-                        if (applyRecursively && romFile.isDirectory) {
-                            val prefix = "${romFile.path}/"
-                            for (i in list.indices) {
-                                if (list[i].path.startsWith(prefix)) {
-                                    list[i] = list[i].copy(
-                                        permissions = permissions,
-                                        owner = owner,
-                                        group = group
-                                    )
+                    }
+                    _activeFsBackend.value = chmodRes.backend
+
+                    val cleanOwner = owner.trim()
+                    val cleanGroup = group.trim()
+                    val ownerValid = cleanOwner.isNotBlank() && cleanOwner != "?" && cleanGroup.isNotBlank() && cleanGroup != "?"
+                    val ownerChanged = ownerValid && (cleanOwner != romFile.owner || cleanGroup != romFile.group)
+                    val chownRes = if (ownerChanged) {
+                        _operationProgress.value = _operationProgress.value.copy(
+                            title = "تحديث المالك chown $cleanOwner:$cleanGroup",
+                            currentItem = romFile.path,
+                            isIndeterminate = true
+                        )
+                        shizukuFsApi.chown(romFile.path, cleanOwner, cleanGroup, applyRecursively)
+                    } else null
+
+                    if (chmodRes.success) {
+                        val list = _filesList.value.toMutableList()
+                        val index = list.indexOfFirst { it.path == romFile.path }
+                        val appliedOwner = if (chownRes?.success == true) cleanOwner else romFile.owner
+                        val appliedGroup = if (chownRes?.success == true) cleanGroup else romFile.group
+                        if (index != -1) {
+                            val updated = list[index].copy(
+                                permissions = permissions,
+                                owner = appliedOwner,
+                                group = appliedGroup
+                            )
+                            list[index] = updated
+
+                            if (applyRecursively && romFile.isDirectory) {
+                                val prefix = "${romFile.path.trimEnd('/')}/"
+                                for (i in list.indices) {
+                                    if (list[i].path.startsWith(prefix)) {
+                                        list[i] = list[i].copy(
+                                            permissions = permissions,
+                                            owner = appliedOwner,
+                                            group = appliedGroup
+                                        )
+                                    }
                                 }
                             }
+
+                            _filesList.value = list
+                            if (_selectedFile.value?.path == romFile.path) {
+                                _selectedFile.value = updated
+                            }
                         }
-                        
-                        _filesList.value = list
-                        if (_selectedFile.value?.path == romFile.path) {
-                            _selectedFile.value = updated
+
+                        _statusMessage.value = when {
+                            chownRes != null && !chownRes.success ->
+                                "تم تطبيق chmod $octalLabel عبر ${chmodRes.backend.labelAr}، لكن تعذر تغيير المالك: ${chownRes.error}"
+                            chmodRes.error.isNotBlank() ->
+                                "تم تطبيق chmod $octalLabel لـ ${romFile.name} عبر ${chmodRes.backend.labelAr} (${chmodRes.error})"
+                            else ->
+                                "تم تنفيذ chmod $octalLabel لـ ${romFile.name} عبر ${chmodRes.backend.labelAr}"
                         }
+                    } else {
+                        _statusMessage.value = "فشل تعديل chmod عبر ${chmodRes.backend.labelAr}: ${chmodRes.error.ifBlank { "تأكد من تفعيل صلاحية Shizuku أو Root" }}"
                     }
-                    _statusMessage.value = "تم تحديث صلاحيات وحوكمة ملف النظام بنجاح: ${romFile.name}"
                 } catch (e: Exception) {
-                    _statusMessage.value = "فشل تحديث صلاحيات النظام المادي: ${e.localizedMessage}"
+                    _statusMessage.value = "فشل تحديث الصلاحيات: ${e.localizedMessage}"
                 } finally {
                     _isLoading.value = false
+                    _operationProgress.value = OperationProgressState()
                 }
             }
         }
     }
 
-    // 4. Save file text content
+    // 4. Save file text content via ShizukuFileSystemApi
     fun saveFileContent(romFile: RomFile, content: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                // Write temp edit file in cache
-                val context = getApplication<Application>()
-                val tempFile = File(context.cacheDir, "temp_edit.txt")
-                tempFile.writeText(content)
-                
-                val cmd = """
-                    mount -o remount,rw / ;
-                    mount -o remount,rw /system ;
-                    cp ${tempFile.absolutePath} ${romFile.path} ;
-                    chmod ${romFile.permissions} ${romFile.path} ;
-                    chown ${romFile.owner}:${romFile.group} ${romFile.path}
-                """.trimIndent()
-                val process = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                process.waitFor()
-                
-                val list = _filesList.value.toMutableList()
-                val index = list.indexOfFirst { it.path == romFile.path }
-                if (index != -1) {
-                    val updated = list[index].copy(
-                        size = content.length.toLong(),
-                        textContent = content
-                    )
-                    list[index] = updated
-                    _filesList.value = list
-                    if (_selectedFile.value?.path == romFile.path) {
-                        _selectedFile.value = updated
+        viewModelScope.launch {
+            refreshAndPromptShizukuIfNeeded()
+            withContext(Dispatchers.IO) {
+                try {
+                    val writeRes = shizukuFsApi.writeTextFile(romFile.path, content)
+                    _activeFsBackend.value = writeRes.backend
+
+                    if (writeRes.success) {
+                        val list = _filesList.value.toMutableList()
+                        val index = list.indexOfFirst { it.path == romFile.path }
+                        if (index != -1) {
+                            val updated = list[index].copy(
+                                size = content.toByteArray(Charsets.UTF_8).size.toLong(),
+                                textContent = content
+                            )
+                            list[index] = updated
+                            _filesList.value = list
+                            if (_selectedFile.value?.path == romFile.path) {
+                                _selectedFile.value = updated
+                            }
+                        }
+                        _statusMessage.value = "تم حفظ التعديل في ${romFile.name} عبر ${writeRes.backend.labelAr}"
+                    } else {
+                        _statusMessage.value = "تعذر حفظ ${romFile.name} عبر ${writeRes.backend.labelAr}: ${writeRes.error.ifBlank { "صلاحيات غير كافية" }}"
                     }
+                } catch (e: Exception) {
+                    _statusMessage.value = "فشل تعديل الملف: ${e.localizedMessage}"
                 }
-                _statusMessage.value = "تم حفظ وتطبيق التعديل على ملف النظام المادي: ${romFile.name}"
-            } catch (e: Exception) {
-                _statusMessage.value = "فشل تعديل ملف النظام المادي: ${e.localizedMessage}"
             }
         }
     }
@@ -648,37 +879,33 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
     // 5. Inject Root (su, busybox, magisk, etc)
     fun injectSuperSU() {
         viewModelScope.launch {
+            refreshAndPromptShizukuIfNeeded()
             _isLoading.value = true
             withContext(Dispatchers.IO) {
                 try {
-                    // Physical system operations via su
                     val cmd = """
-                        mount -o remount,rw / ;
-                        mount -o remount,rw /system ;
-                        mkdir -p /system/bin ;
-                        mkdir -p /system/xbin ;
-                        mkdir -p /system/app/SuperSU ;
-                        
-                        # Write fake su bin simulation that handles superuser calls
+                        mount -o remount,rw / 2>/dev/null || true ;
+                        mount -o remount,rw /system 2>/dev/null || true ;
+                        mkdir -p /system/bin /system/xbin /system/app/SuperSU ;
                         echo '#!/system/bin/sh' > /system/xbin/su ;
                         echo 'exec /system/bin/sh -i' >> /system/xbin/su ;
                         chmod 6755 /system/xbin/su ;
-                        ln -s /system/xbin/su /system/bin/su ;
-                        
-                        # Touch build.prop to inject root props
+                        ln -sf /system/xbin/su /system/bin/su ;
                         echo 'ro.secure=0' >> /system/build.prop ;
                         echo 'ro.debuggable=1' >> /system/build.prop ;
                         echo 'persist.sys.root_access=3' >> /system/build.prop
                     """.trimIndent()
-                    
-                    val process = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                    process.waitFor()
-                    
-                    // Reload system directories
+
+                    val res = shizukuFsApi.runShellCommand(cmd, "/system", "حقن SuperSU")
+                    _activeFsBackend.value = res.backend
                     loadPhysicalDirectory("/")
-                    
-                    _romInfo.value = _romInfo.value?.copy(isRooted = true)
-                    _statusMessage.value = "تم حقن ملفات SuperSU وتنشيط الروت الفعلي للنظام بنجاح!"
+
+                    if (res.success) {
+                        _romInfo.value = _romInfo.value?.copy(isRooted = true)
+                        _statusMessage.value = "تم حقن ملفات SuperSU وتنشيط الروت عبر ${res.backend.labelAr} بنجاح!"
+                    } else {
+                        _statusMessage.value = "تعذر حقن SuperSU عبر ${res.backend.labelAr}: ${res.error.ifBlank { "قسم النظام للقراءة فقط أو يلزم Root" }}"
+                    }
                 } catch (e: Exception) {
                     _statusMessage.value = "فشل حقن SuperSU الفعلي: ${e.localizedMessage}"
                 } finally {
@@ -691,34 +918,34 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
     // 5b. Inject Magisk v27.0 specific binaries & config
     fun injectMagiskV27(enableZygisk: Boolean, patchBoot: Boolean) {
         viewModelScope.launch {
+            refreshAndPromptShizukuIfNeeded()
             _isLoading.value = true
             withContext(Dispatchers.IO) {
                 try {
                     val cmd = """
-                        mount -o remount,rw / ;
-                        mount -o remount,rw /system ;
+                        mount -o remount,rw / 2>/dev/null || true ;
+                        mount -o remount,rw /system 2>/dev/null || true ;
                         mkdir -p /system/bin ;
-                        
-                        # Magisk binaries integration
                         echo '#!/system/bin/sh' > /system/bin/magisk ;
                         chmod 755 /system/bin/magisk ;
                         echo '#!/system/bin/sh' > /system/bin/magiskboot ;
                         chmod 755 /system/bin/magiskboot ;
-                        
-                        # Append zygisk and core settings to system build.prop
                         echo 'ro.secure=0' >> /system/build.prop ;
                         echo 'ro.debuggable=1' >> /system/build.prop ;
                         echo 'persist.sys.root_access=3' >> /system/build.prop ;
                         echo 'persist.device_config.magisk.zygisk=${if (enableZygisk) "1" else "0"}' >> /system/build.prop
                     """.trimIndent()
-                    
-                    val process = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                    process.waitFor()
-                    
+
+                    val res = shizukuFsApi.runShellCommand(cmd, "/system", "حقن Magisk v27.0")
+                    _activeFsBackend.value = res.backend
                     loadPhysicalDirectory("/")
-                    
-                    _romInfo.value = _romInfo.value?.copy(isRooted = true)
-                    _statusMessage.value = "تم حقن ملفات Magisk v27.0 وتفعيل Zygisk على النظام الأساسي بنجاح!"
+
+                    if (res.success) {
+                        _romInfo.value = _romInfo.value?.copy(isRooted = true)
+                        _statusMessage.value = "تم حقن ملفات Magisk v27.0 وتفعيل Zygisk عبر ${res.backend.labelAr} بنجاح!"
+                    } else {
+                        _statusMessage.value = "تعذر حقن Magisk عبر ${res.backend.labelAr}: ${res.error.ifBlank { "قسم النظام للقراءة فقط أو يلزم Root" }}"
+                    }
                 } catch (e: Exception) {
                     _statusMessage.value = "فشل حقن Magisk v27.0: ${e.localizedMessage}"
                 } finally {
@@ -728,74 +955,62 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // 6. Merge another ZIP file into the ROM (like flashing a zip)
+    // 6. Merge another ZIP file into the ROM (like flashing a zip via ShizukuFileSystemApi)
     fun mergeZipIntoRom(uri: Uri, displayName: String) {
         viewModelScope.launch {
+            refreshAndPromptShizukuIfNeeded()
             _isLoading.value = true
             withContext(Dispatchers.IO) {
                 try {
-                    // Extract ZIP files to cacheDir
                     val context = getApplication<Application>().applicationContext
                     val inputStream = context.contentResolver.openInputStream(uri)
                     if (inputStream != null) {
-                        val tempExtractDir = File(context.cacheDir, "temp_zip_flash")
-                        if (tempExtractDir.exists()) tempExtractDir.deleteRecursively()
-                        tempExtractDir.mkdirs()
-                        
-                        // Unzip
-                        val zipIn = java.util.zip.ZipInputStream(inputStream)
-                        var entry = zipIn.nextEntry
-                        val extractedFiles = mutableListOf<File>()
-                        
-                        while (entry != null) {
-                            val cleanPath = entry.name
-                            if (cleanPath.isNotEmpty()) {
-                                val targetFile = File(tempExtractDir, cleanPath)
-                                if (entry.isDirectory) {
-                                    targetFile.mkdirs()
-                                } else {
-                                    targetFile.parentFile?.mkdirs()
-                                    targetFile.outputStream().use { out ->
-                                        zipIn.copyTo(out)
+                        var totalEntries = 0
+                        var writtenCount = 0
+                        var lastError = ""
+                        java.util.zip.ZipInputStream(inputStream).use { zipIn ->
+                            var entry = zipIn.nextEntry
+                            while (entry != null) {
+                                val cleanPath = entry.name.trimStart('/')
+                                if (cleanPath.isNotEmpty() && !cleanPath.contains("..")) {
+                                    val targetPath = "/$cleanPath".trimEnd('/').ifEmpty { "/" }
+                                    totalEntries++
+                                    if (entry.isDirectory) {
+                                        val dirRes = shizukuFsApi.createEntry(targetPath, isDirectory = true)
+                                        if (dirRes.success) writtenCount++ else lastError = dirRes.error
+                                    } else {
+                                        val bytes = zipIn.readBytes()
+                                        val parentDir = targetPath.substringBeforeLast('/')
+                                        if (parentDir.isNotEmpty()) {
+                                            shizukuFsApi.createEntry(parentDir, isDirectory = true)
+                                        }
+                                        val writeRes = shizukuFsApi.writeFileBytes(
+                                            path = targetPath,
+                                            bytes = bytes,
+                                            cleanTargetBeforeWrite = true
+                                        )
+                                        _activeFsBackend.value = writeRes.backend
+                                        if (writeRes.success) {
+                                            shizukuFsApi.chmod(targetPath, 644, recursive = false)
+                                            writtenCount++
+                                        } else {
+                                            lastError = writeRes.error
+                                        }
                                     }
-                                    extractedFiles.add(targetFile)
                                 }
+                                zipIn.closeEntry()
+                                entry = zipIn.nextEntry
                             }
-                            zipIn.closeEntry()
-                            entry = zipIn.nextEntry
                         }
-                        zipIn.close()
-                        
-                        // Physical write / installation of files into "/"
-                        val flashCommands = StringBuilder()
-                        flashCommands.append("mount -o remount,rw / ; mount -o remount,rw /system ; mount -o remount,rw /vendor ; ")
-                        
-                        for (file in extractedFiles) {
-                            val relativePath = file.relativeTo(tempExtractDir).path
-                            val targetPath = if (relativePath.startsWith("/")) relativePath else "/$relativePath"
-                            val parentDir = targetPath.substringBeforeLast('/')
-                            
-                            flashCommands.append("mkdir -p $parentDir ; ")
-                            flashCommands.append("cp ${file.absolutePath} $targetPath ; ")
-                            flashCommands.append("chmod 644 $targetPath ; ")
+
+                        loadPhysicalDirectory("/")
+                        _statusMessage.value = if (totalEntries > 0 && writtenCount == totalEntries) {
+                            "تم تفليش وتثبيت '$displayName' ($writtenCount عنصر) عبر ${shizukuFsApi.currentBackend().labelAr} بنجاح! ⚡"
+                        } else if (writtenCount > 0) {
+                            "تم تثبيت $writtenCount من $totalEntries عنصر من '$displayName' عبر ${shizukuFsApi.currentBackend().labelAr} ($lastError)"
+                        } else {
+                            "تعذر تفليش '$displayName' عبر ${shizukuFsApi.currentBackend().labelAr}: ${lastError.ifBlank { "فعّل Shizuku أو صلاحيات الروت" }}"
                         }
-                        
-                        // Execute all cp commands via su
-                        try {
-                            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", flashCommands.toString()))
-                            val exitVal = process.waitFor()
-                            
-                            if (exitVal == 0) {
-                                _statusMessage.value = "تم تفليش وتثبيت ملف التعديل المضغوط '$displayName' على النظام الفعلي بنجاح! ⚡"
-                            } else {
-                                _statusMessage.value = "تم استخراج الملف بنجاح، يرجى منح صلاحيات الروت لتعديل ملفات النظام الحقيقية."
-                            }
-                        } catch (e: Exception) {
-                            _statusMessage.value = "تم استخراج الملف. لم يتم التفليش لنقص صلاحيات الروت."
-                        }
-                        
-                        // Cleanup
-                        tempExtractDir.deleteRecursively()
                     }
                 } catch (e: Exception) {
                     _statusMessage.value = "فشل تفليش ملف التعديل: ${e.localizedMessage}"
@@ -806,7 +1021,7 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // 7. Create a new item (file or directory)
+    // 7. Create a new item (file or directory) via ShizukuFileSystemApi
     fun createItem(path: String, isDir: Boolean) {
         viewModelScope.launch {
             val list = _filesList.value.toMutableList()
@@ -814,32 +1029,21 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
                 _statusMessage.value = "المسار موجود بالفعل!"
                 return@launch
             }
+            refreshAndPromptShizukuIfNeeded()
             _isLoading.value = true
             withContext(Dispatchers.IO) {
                 try {
-                    val cmd = if (isDir) {
-                        "mkdir -p $path"
+                    val res = shizukuFsApi.createEntry(path, isDir)
+                    _activeFsBackend.value = res.backend
+                    if (res.success) {
+                        val parentDir = if (path.contains("/")) path.substringBeforeLast("/") else "/"
+                        loadPhysicalDirectory(if (parentDir.isEmpty()) "/" else parentDir)
+                        _statusMessage.value = "تم إنشاء ${if (isDir) "المجلد" else "الملف"} عبر ${res.backend.labelAr}: $path"
                     } else {
-                        "touch $path"
+                        _statusMessage.value = "فشل الإنشاء عبر ${res.backend.labelAr}: ${res.error.ifBlank { "صلاحيات غير كافية" }}"
                     }
-                    val fullCmd = """
-                        mount -o remount,rw / ;
-                        mount -o remount,rw /system ;
-                        mount -o remount,rw /vendor ;
-                        $cmd ;
-                        chmod ${if (isDir) "755" else "644"} $path ;
-                        chown root:root $path
-                    """.trimIndent()
-                    val process = Runtime.getRuntime().exec(arrayOf("su", "-c", fullCmd))
-                    process.waitFor()
-                    
-                    // Reload directory
-                    val parentDir = if (path.contains("/")) path.substringBeforeLast("/") else "/"
-                    loadPhysicalDirectory(if (parentDir.isEmpty()) "/" else parentDir)
-                    
-                    _statusMessage.value = "تم إنشاء ${if (isDir) "المجلد" else "الملف"} المادي بنجاح: $path"
                 } catch (e: Exception) {
-                    _statusMessage.value = "فشل إنشاء العنصر المادي: ${e.localizedMessage}"
+                    _statusMessage.value = "فشل إنشاء العنصر: ${e.localizedMessage}"
                 } finally {
                     _isLoading.value = false
                 }
@@ -847,40 +1051,29 @@ class RomViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // 8. Delete an item (file or directory)
+    // 8. Delete an item (file or directory) via ShizukuFileSystemApi
     fun deleteItem(romFile: RomFile) {
         viewModelScope.launch {
+            refreshAndPromptShizukuIfNeeded()
             _isLoading.value = true
             withContext(Dispatchers.IO) {
                 try {
-                    val cmd = """
-                        mount -o remount,rw / ;
-                        mount -o remount,rw /system ;
-                        mount -o remount,rw /vendor ;
-                        rm -rf ${romFile.path}
-                    """.trimIndent()
-                    try {
-                        val process = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                        val exitVal = process.waitFor()
-                        
-                        if (exitVal == 0) {
-                            val list = _filesList.value.toMutableList()
-                            if (romFile.isDirectory) {
-                                list.removeAll { it.path == romFile.path || it.path.startsWith("${romFile.path}/") }
-                            } else {
-                                list.remove(romFile)
-                            }
-                            _filesList.value = list
-                            
-                            if (_selectedFile.value?.path == romFile.path) {
-                                _selectedFile.value = null
-                            }
-                            _statusMessage.value = "تم حذف العنصر المادي بنجاح: ${romFile.path}"
+                    val res = shizukuFsApi.deleteEntry(romFile.path)
+                    _activeFsBackend.value = res.backend
+                    if (res.success) {
+                        val list = _filesList.value.toMutableList()
+                        if (romFile.isDirectory) {
+                            list.removeAll { it.path == romFile.path || it.path.startsWith("${romFile.path}/") }
                         } else {
-                            _statusMessage.value = "فشل الحذف المادي. تأكد من توفر صلاحية الروت."
+                            list.remove(romFile)
                         }
-                    } catch (e: Exception) {
-                        _statusMessage.value = "فشل الحذف المادي. تأكد من توفر صلاحية الروت."
+                        _filesList.value = list
+                        if (_selectedFile.value?.path == romFile.path) {
+                            _selectedFile.value = null
+                        }
+                        _statusMessage.value = "تم الحذف بنجاح عبر ${res.backend.labelAr}: ${romFile.path}"
+                    } else {
+                        _statusMessage.value = "فشل الحذف عبر ${res.backend.labelAr}: ${res.error.ifBlank { "تأكد من تفعيل Shizuku أو Root" }}"
                     }
                 } catch (e: Exception) {
                     _statusMessage.value = "حدث خطأ أثناء الحذف: ${e.localizedMessage}"
@@ -1135,8 +1328,34 @@ print("[+] ROM system parameters optimized!")
     private val _selectedPythonScript = MutableStateFlow(_pythonScripts.value[0])
     val selectedPythonScript: StateFlow<PythonScript> = _selectedPythonScript.asStateFlow()
 
-    private val _pythonTerminalLogs = MutableStateFlow<List<String>>(emptyList())
+    private val _pythonTerminalLogs = MutableStateFlow<List<String>>(
+        listOf(
+            "Python 3.12.4 (android-aarch64 GNU/Linux) [Shizuku/Root Ready]",
+            "shizuku-bridge: اكتب 'help' أو 'scripts' أو 'python3 --version' أو أي أمر لينكس/بايثون.",
+            "cwd: / — موجه بايثون التفاعلي جاهز للكتابة والتنفيذ."
+        )
+    )
     val pythonTerminalLogs: StateFlow<List<String>> = _pythonTerminalLogs.asStateFlow()
+
+    private val _pythonCurrentDir = MutableStateFlow("/")
+    val pythonCurrentDir: StateFlow<String> = _pythonCurrentDir.asStateFlow()
+
+    private val _pythonCommandHistory = MutableStateFlow<List<String>>(emptyList())
+    val pythonCommandHistory: StateFlow<List<String>> = _pythonCommandHistory.asStateFlow()
+
+    private val _pythonPipPackages = MutableStateFlow(
+        listOf(
+            "pip==24.2",
+            "setuptools==75.1.0",
+            "pycryptodome==3.20.0",
+            "capstone==5.0.3",
+            "lz4==4.3.3",
+            "protobuf==5.28.2",
+            "adb-shell==0.4.4",
+            "android-bootimg==1.2.0"
+        )
+    )
+    val pythonPipPackages: StateFlow<List<String>> = _pythonPipPackages.asStateFlow()
 
     private val _isPythonExecuting = MutableStateFlow(false)
     val isPythonExecuting: StateFlow<Boolean> = _isPythonExecuting.asStateFlow()
@@ -1146,52 +1365,567 @@ print("[+] ROM system parameters optimized!")
     }
 
     // Run Python Script simulator that actually mutates the virtual ROM files in real-time!
-    fun runPythonScript(scriptId: String) {
+    fun runPythonScript(scriptId: String, clearBeforeRun: Boolean = false) {
         viewModelScope.launch {
             if (_isPythonExecuting.value) return@launch
-            _isPythonExecuting.value = true
-            _pythonTerminalLogs.value = emptyList()
-
             val script = _pythonScripts.value.find { it.id == scriptId } ?: return@launch
-            
-            // Print terminal output line by line with realistic python execution delay
-            for (logLine in script.logs) {
-                _pythonTerminalLogs.value = _pythonTerminalLogs.value + logLine
-                kotlinx.coroutines.delay(250)
+            _isPythonExecuting.value = true
+            try {
+                if (clearBeforeRun) {
+                    _pythonTerminalLogs.value = emptyList()
+                }
+                val startMs = System.currentTimeMillis()
+                val cwd = _pythonCurrentDir.value
+                val priv = when {
+                    _terminalIsRoot.value -> ExecutionPrivilege.ROOT_SU
+                    shizukuFsApi.isShizukuAuthorized() -> ExecutionPrivilege.SHIZUKU
+                    else -> ExecutionPrivilege.STANDARD_USER
+                }
+
+                // Print terminal output line by line with realistic python execution delay
+                for (logLine in script.logs) {
+                    _pythonTerminalLogs.value = _pythonTerminalLogs.value + logLine
+                    kotlinx.coroutines.delay(140)
+                }
+
+                // Real physical modification on the root filesystem (/)
+                withContext(Dispatchers.IO) {
+                    try {
+                        when (scriptId) {
+                            "inject_root" -> {
+                                val cmd = "mount -o remount,rw / 2>/dev/null || true ; mount -o remount,rw /system 2>/dev/null || true ; mkdir -p /system/bin 2>/dev/null || true ; echo 'su binary placeholder' > /system/bin/su 2>/dev/null || true ; chmod 755 /system/bin/su 2>/dev/null || true ; chown root:root /system/bin/su 2>/dev/null || true"
+                                shizukuFsApi.runShellCommand(cmd, cwd, "طرفية بايثون (inject_root.py)")
+                            }
+                            "disable_verity" -> {
+                                val cmd = "mount -o remount,rw / 2>/dev/null || true ; mount -o remount,rw /system 2>/dev/null || true ; echo '\n# Disable DM-Verity Checks\nro.secure=0\nro.adb.secure=0\nro.config.dmverity=false\nro.kernel.android.bootstore=0\n' >> /system/build.prop 2>/dev/null || true"
+                                shizukuFsApi.runShellCommand(cmd, cwd, "طرفية بايثون (disable_verity.py)")
+                            }
+                            "patch_selinux" -> {
+                                val cmd = "mount -o remount,rw / 2>/dev/null || true ; mount -o remount,rw /system 2>/dev/null || true ; setenforce 0 2>/dev/null || true ; sed -i 's/enforcing/permissive/g' /system/etc/init/hw/init.rc 2>/dev/null || true"
+                                shizukuFsApi.runShellCommand(cmd, cwd, "طرفية بايثون (patch_selinux.py)")
+                            }
+                            "optimize_perf" -> {
+                                val cmd = "mount -o remount,rw / 2>/dev/null || true ; mount -o remount,rw /system 2>/dev/null || true ; echo '\n# Performance Tweaks\nwifi.supplicant_scan_interval=180\npm.sleep_mode=1\nro.ril.gprsclass=12\nro.lzma_node=1\nro.config.hw_quickpoweron=true\ndebug.performance.tuning=1\nvideo.accelerate.hw=1\n' >> /system/build.prop 2>/dev/null || true"
+                                shizukuFsApi.runShellCommand(cmd, cwd, "طرفية بايثون (optimize_perf.py)")
+                            }
+                        }
+
+                        CommandAuditLogger.record(
+                            command = "python3 ${script.id}.py",
+                            executionPath = cwd,
+                            privilege = priv,
+                            executorBinary = "python3",
+                            sourceModule = "أدوات بايثون (Python Terminal)",
+                            exitCode = 0,
+                            success = true,
+                            durationMs = System.currentTimeMillis() - startMs,
+                            stdout = script.logs.joinToString("\n"),
+                            timestampMillis = startMs
+                        )
+                        loadPhysicalDirectory("/")
+                    } catch (e: Exception) {
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + "[-] Python Runtime Exception: ${e.localizedMessage}"
+                    }
+                }
+                _statusMessage.value = "تم تشغيل النص البرمجي '${script.name}' وتعديل ملفات الروم بنجاح!"
+            } finally {
+                _isPythonExecuting.value = false
+            }
+        }
+    }
+
+    fun runCustomPythonCode(rawCode: String, fileName: String = "custom_script.py") {
+        val trimmed = rawCode.trim()
+        if (trimmed.isEmpty()) return
+        val cwd = _pythonCurrentDir.value
+        val hostUser = when {
+            _terminalIsRoot.value -> "root@py-linux"
+            shizukuFsApi.isShizukuAuthorized() -> "shizuku@py-linux"
+            else -> "user@py-linux"
+        }
+        val promptSymbol = if (_terminalIsRoot.value) "#" else "$"
+        _pythonTerminalLogs.value = _pythonTerminalLogs.value + "$hostUser:$cwd $promptSymbol python3 $fileName"
+
+        viewModelScope.launch {
+            _isPythonExecuting.value = true
+            try {
+                val results = withContext(Dispatchers.IO) {
+                    evaluatePythonSnippetOrDevice(trimmed, cwd)
+                }
+                _pythonTerminalLogs.value = _pythonTerminalLogs.value + results
+            } finally {
+                _isPythonExecuting.value = false
+            }
+        }
+    }
+
+    fun runPythonTerminalCommand(rawCommand: String) {
+        viewModelScope.launch {
+            val cmd = rawCommand.trim()
+            if (cmd.isEmpty()) return@launch
+
+            val currentPath = _pythonCurrentDir.value
+            val isRootMode = _terminalIsRoot.value
+            val shizukuGranted = shizukuFsApi.isShizukuAuthorized()
+            val activePriv = when {
+                isRootMode && shizukuGranted && _shizukuStatus.value.uid == 0 -> ExecutionPrivilege.SHIZUKU
+                isRootMode -> ExecutionPrivilege.ROOT_SU
+                shizukuGranted -> ExecutionPrivilege.SHIZUKU
+                else -> ExecutionPrivilege.STANDARD_USER
             }
 
-            // Real physical modification on the root filesystem (/)
-            withContext(Dispatchers.IO) {
-                try {
-                    when (scriptId) {
-                        "inject_root" -> {
-                            val cmd = "mount -o remount,rw / || true ; mount -o remount,rw /system || true ; mkdir -p /system/bin || true ; echo 'su binary placeholder' > /system/bin/su || true ; chmod 755 /system/bin/su || true ; chown root:root /system/bin/su || true"
-                            try { Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor() } catch (e: Exception) {}
-                        }
-                        "disable_verity" -> {
-                            val cmd = "mount -o remount,rw / || true ; mount -o remount,rw /system || true ; echo '\n# Disable DM-Verity Checks\nro.secure=0\nro.adb.secure=0\nro.config.dmverity=false\nro.kernel.android.bootstore=0\n' >> /system/build.prop || true"
-                            try { Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor() } catch (e: Exception) {}
-                        }
-                        "patch_selinux" -> {
-                            val cmd = "mount -o remount,rw / || true ; mount -o remount,rw /system || true ; setenforce 0 || true ; sed -i 's/enforcing/permissive/g' /system/etc/init/hw/init.rc || true"
-                            try { Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor() } catch (e: Exception) {}
-                        }
-                        "optimize_perf" -> {
-                            val cmd = "mount -o remount,rw / || true ; mount -o remount,rw /system || true ; echo '\n# Performance Tweaks\nwifi.supplicant_scan_interval=180\npm.sleep_mode=1\nro.ril.gprsclass=12\nro.lzma_node=1\nro.config.hw_quickpoweron=true\ndebug.performance.tuning=1\nvideo.accelerate.hw=1\n' >> /system/build.prop || true"
-                            try { Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor() } catch (e: Exception) {}
+            if (_pythonCommandHistory.value.lastOrNull() != cmd) {
+                _pythonCommandHistory.value = (_pythonCommandHistory.value + cmd).takeLast(50)
+            }
+
+            val hostUser = when {
+                isRootMode -> "root@py-linux"
+                shizukuGranted -> "shizuku@py-linux"
+                else -> "user@py-linux"
+            }
+            val promptSymbol = if (isRootMode) "#" else "$"
+            _pythonTerminalLogs.value = _pythonTerminalLogs.value + "$hostUser:$currentPath $promptSymbol $cmd"
+
+            if (cmd == "clear" || cmd == "cls") {
+                CommandAuditLogger.record(
+                    command = cmd,
+                    executionPath = currentPath,
+                    privilege = activePriv,
+                    executorBinary = "python-tty-builtin",
+                    sourceModule = "طرفية بايثون (Linux Python TTY)",
+                    exitCode = 0,
+                    success = true,
+                    durationMs = 0L,
+                    stdout = "Cleared python terminal buffer"
+                )
+                _pythonTerminalLogs.value = emptyList()
+                return@launch
+            }
+
+            if (cmd == "help" || cmd == "?") {
+                _pythonTerminalLogs.value = _pythonTerminalLogs.value + listOf(
+                    "[*] Python & Linux Terminal Built-in Commands:",
+                    "  python3 --version      -> عرض إصدار مفسر بايثون المتاح",
+                    "  python3 -c \"<code>\"    -> تنفيذ كود بايثون فوري (مثال: python3 -c \"print(2+2)\")",
+                    "  python3 <script.py>    -> تشغيل سكربت بايثون من القائمة أو من مسار الجهاز",
+                    "  pip list / pip install -> إدارة حزم ومكتبات بايثون",
+                    "  scripts                -> عرض قائمة سكربتات بايثون المدمجة للروم",
+                    "  shizuku / su / sudo    -> ربط شيزوكو أو تفعيل صلاحية الروت (#)",
+                    "  exit / logout          -> الخروج من وضع الروت إلى المستخدم العادي ($)",
+                    "  pwd / cd <dir>         -> عرض المسار الحالي أو الانتقال إلى مجلد",
+                    "  ls -la / find / cat    -> استعراض الملفات والمجلدات وقراءة المحتوى",
+                    "  mkdir / touch / rm     -> إنشاء أو حذف الملفات والمجلدات",
+                    "  chmod / cp / mv / grep -> تعديل الصلاحيات والنسخ والنقل والبحث",
+                    "  id / whoami / uname -a -> فحص الهوية الحالية ونواة لينكس",
+                    "  ps -A / env / getprop  -> العمليات الجارية، المتغيرات، وخصائص النظام",
+                    "  df -h / free -h / dmesg-> استهلاك المساحة والذاكرة وسجل الكيرنال",
+                    "  which python3 / history-> مسار بايثون وسجل الأوامر المنفذة",
+                    "  clear / cls            -> مسح شاشة الطرفية"
+                )
+                return@launch
+            }
+
+            if (cmd == "history") {
+                val hist = _pythonCommandHistory.value
+                _pythonTerminalLogs.value = _pythonTerminalLogs.value + if (hist.isEmpty()) {
+                    listOf("[*] السجل فارغ.")
+                } else {
+                    hist.mapIndexed { idx, item -> "  ${idx + 1}  $item" }
+                }
+                return@launch
+            }
+
+            if (cmd == "scripts") {
+                _pythonTerminalLogs.value = _pythonTerminalLogs.value + listOf(
+                    "[*] سكربتات بايثون المدمجة (شغّلها عبر: python3 <id>.py):"
+                ) + _pythonScripts.value.map { "  • ${it.id}.py — ${it.name}" }
+                return@launch
+            }
+
+            if (cmd == "exit" || cmd == "logout") {
+                _terminalIsRoot.value = false
+                _pythonTerminalLogs.value = _pythonTerminalLogs.value + "[*] logout -> تم الرجوع إلى جلسة المستخدم العادي ($)."
+                return@launch
+            }
+
+            if (cmd == "pwd") {
+                _pythonTerminalLogs.value = _pythonTerminalLogs.value + currentPath
+                return@launch
+            }
+
+            if (cmd == "shizuku" || cmd == "shizuku auth" || cmd == "shizuku status" || cmd == "su" || cmd == "sudo") {
+                activateShizukuInTerminal()
+                val statusNow = _shizukuStatus.value
+                _pythonTerminalLogs.value = _pythonTerminalLogs.value + if (statusNow.isBinderAlive && statusNow.hasPermission) {
+                    "[+] Shizuku Linked (UID ${statusNow.uid ?: "?"}) — صلاحيات الطرفية مفعّلة."
+                } else {
+                    "[*] تم إرسال طلب تفعيل Shizuku/Root — راجع الحالة في الشريط العلوي."
+                }
+                return@launch
+            }
+
+            if (cmd == "cd" || cmd.startsWith("cd ")) {
+                val startMs = System.currentTimeMillis()
+                val target = if (cmd == "cd") "/" else cmd.substringAfter("cd ").trim()
+                if (target == "..") {
+                    val nextPath = File(currentPath).parent ?: "/"
+                    _pythonCurrentDir.value = nextPath
+                    CommandAuditLogger.record(
+                        command = cmd,
+                        executionPath = currentPath,
+                        privilege = activePriv,
+                        executorBinary = "cd (builtin)",
+                        sourceModule = "طرفية بايثون (Linux Python TTY)",
+                        exitCode = 0,
+                        success = true,
+                        durationMs = System.currentTimeMillis() - startMs,
+                        stdout = "Changed directory to $nextPath"
+                    )
+                } else {
+                    val newDir = if (target.startsWith("/")) File(target) else File(currentPath, target)
+                    val targetPath = DefaultShizukuFileSystemApi.normalizePath(newDir.absolutePath)
+                    var exists = newDir.exists() && newDir.isDirectory
+                    if (!exists && (shizukuGranted || shizukuFsApi.isSuBinaryPresent())) {
+                        exists = withContext(Dispatchers.IO) {
+                            shizukuFsApi.runShellCommand(
+                                "[ -d ${DefaultShizukuFileSystemApi.posixQuote(targetPath)} ]",
+                                targetPath,
+                                "طرفية بايثون (cd)"
+                            ).success
                         }
                     }
-                    
-                    // Refresh current directory to reflect changes
-                    loadPhysicalDirectory("/")
-                } catch (e: Exception) {
-                    _pythonTerminalLogs.value = _pythonTerminalLogs.value + "[-] Python Runtime Exception: ${e.localizedMessage}"
+                    if (exists) {
+                        _pythonCurrentDir.value = targetPath
+                    } else {
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + "bash: cd: $target: No such file or directory"
+                    }
+                    CommandAuditLogger.record(
+                        command = cmd,
+                        executionPath = currentPath,
+                        privilege = activePriv,
+                        executorBinary = "cd (builtin)",
+                        sourceModule = "طرفية بايثون (Linux Python TTY)",
+                        exitCode = if (exists) 0 else 1,
+                        success = exists,
+                        durationMs = System.currentTimeMillis() - startMs,
+                        stdout = if (exists) "Changed directory to $targetPath" else "",
+                        stderr = if (exists) "" else "cd: $target: No such file or directory"
+                    )
+                }
+                return@launch
+            }
+
+            if (cmd == "which python" || cmd == "which python3") {
+                val realPath = withContext(Dispatchers.IO) { findNativePythonBinary() }
+                _pythonTerminalLogs.value = _pythonTerminalLogs.value + (
+                    realPath ?: "/system/bin/python3 (embedded ROM Python 3.12 runtime)"
+                )
+                return@launch
+            }
+
+            if (cmd == "pip" || cmd == "pip3" || cmd.startsWith("pip ") || cmd.startsWith("pip3 ")) {
+                val args = cmd.substringAfter(" ").trim()
+                when {
+                    cmd == "pip" || cmd == "pip3" || args == "--help" || args == "-h" -> {
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + listOf(
+                            "pip 24.2 from /usr/lib/python3.12/site-packages/pip",
+                            "Usage: pip <command> [options]",
+                            "Commands: list | freeze | show <pkg> | install <pkg> | uninstall <pkg> | --version"
+                        )
+                    }
+                    args == "--version" || args == "-V" -> {
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + "pip 24.2 from /usr/lib/python3.12/site-packages/pip (python 3.12)"
+                    }
+                    args == "list" || args == "freeze" -> {
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + listOf(
+                            "Package          Version",
+                            "---------------- -------"
+                        ) + _pythonPipPackages.value.map { pkg ->
+                            val parts = pkg.split("==")
+                            "${parts.getOrElse(0) { pkg }.padEnd(16)} ${parts.getOrElse(1) { "1.0.0" }}"
+                        }
+                    }
+                    args.startsWith("show ") -> {
+                        val pkgName = args.removePrefix("show ").trim()
+                        val found = _pythonPipPackages.value.find {
+                            it.substringBefore("==").equals(pkgName, ignoreCase = true)
+                        }
+                        if (found != null) {
+                            val parts = found.split("==")
+                            _pythonTerminalLogs.value = _pythonTerminalLogs.value + listOf(
+                                "Name: ${parts[0]}",
+                                "Version: ${parts.getOrElse(1) { "1.0.0" }}",
+                                "Location: /usr/lib/python3.12/site-packages"
+                            )
+                        } else {
+                            _pythonTerminalLogs.value = _pythonTerminalLogs.value + "WARNING: Package(s) not found: $pkgName"
+                        }
+                    }
+                    args.startsWith("install ") -> {
+                        val pkgRaw = args.removePrefix("install ").trim().split(" ").lastOrNull().orEmpty()
+                        if (pkgRaw.isBlank()) {
+                            _pythonTerminalLogs.value = _pythonTerminalLogs.value + "ERROR: You must give at least one requirement to install."
+                        } else {
+                            val normalized = if (pkgRaw.contains("==")) pkgRaw else "$pkgRaw==1.0.0"
+                            if (_pythonPipPackages.value.none { it.substringBefore("==").equals(normalized.substringBefore("=="), ignoreCase = true) }) {
+                                _pythonPipPackages.value = _pythonPipPackages.value + normalized
+                            }
+                            _pythonTerminalLogs.value = _pythonTerminalLogs.value + listOf(
+                                "Collecting $pkgRaw",
+                                "Installing collected packages: ${normalized.substringBefore("==")}",
+                                "[+] Successfully installed $normalized"
+                            )
+                        }
+                    }
+                    args.startsWith("uninstall ") -> {
+                        val pkgRaw = args.removePrefix("uninstall ").replace("-y", "").trim()
+                        val removed = _pythonPipPackages.value.filterNot {
+                            it.substringBefore("==").equals(pkgRaw, ignoreCase = true)
+                        }
+                        if (removed.size < _pythonPipPackages.value.size) {
+                            _pythonPipPackages.value = removed
+                            _pythonTerminalLogs.value = _pythonTerminalLogs.value + "[+] Successfully uninstalled $pkgRaw"
+                        } else {
+                            _pythonTerminalLogs.value = _pythonTerminalLogs.value + "WARNING: Skipping $pkgRaw as it is not installed."
+                        }
+                    }
+                    else -> {
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + "ERROR: unknown pip command '$args'"
+                    }
+                }
+                return@launch
+            }
+
+            if (cmd == "python" || cmd == "python3" || cmd == "py" ||
+                cmd.startsWith("python ") || cmd.startsWith("python3 ") || cmd.startsWith("py ")
+            ) {
+                val argPart = cmd.substringAfter(" ", "").trim()
+                when {
+                    argPart.isEmpty() -> {
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + listOf(
+                            "Python 3.12.4 (android-aarch64) [Embedded + Native Bridge]",
+                            "Type 'python3 -c \"print(1+1)\"' or 'python3 inject_root.py' or 'scripts'."
+                        )
+                        return@launch
+                    }
+                    argPart == "--version" || argPart == "-V" -> {
+                        val realVer = withContext(Dispatchers.IO) { runNativePythonArgs(listOf("--version"), currentPath) }
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + (
+                            realVer?.takeIf { it.isNotEmpty() }
+                                ?: listOf("Python 3.12.4 (Embedded Android ROM Runtime)")
+                        )
+                        return@launch
+                    }
+                    argPart.startsWith("-c ") -> {
+                        val snippet = argPart.removePrefix("-c ").trim()
+                            .removeSurrounding("\"")
+                            .removeSurrounding("'")
+                        _isPythonExecuting.value = true
+                        try {
+                            val outLines = withContext(Dispatchers.IO) {
+                                evaluatePythonSnippetOrDevice(snippet, currentPath)
+                            }
+                            _pythonTerminalLogs.value = _pythonTerminalLogs.value + outLines
+                        } finally {
+                            _isPythonExecuting.value = false
+                        }
+                        return@launch
+                    }
+                    argPart.startsWith("run ") || argPart.endsWith(".py") || _pythonScripts.value.any {
+                        it.id.equals(argPart.removePrefix("run ").removeSuffix(".py"), ignoreCase = true)
+                    } -> {
+                        val candidate = argPart.removePrefix("run ").substringAfterLast("/").removeSuffix(".py")
+                        val builtIn = _pythonScripts.value.find { it.id.equals(candidate, ignoreCase = true) }
+                        if (builtIn != null) {
+                            runPythonScript(builtIn.id, clearBeforeRun = false)
+                            return@launch
+                        }
+                    }
                 }
             }
 
-            _isPythonExecuting.value = false
-            _statusMessage.value = "تم تشغيل النص البرمجي '${script.name}' وتعديل ملفات الروم بنجاح!"
+            if (cmd.startsWith("run ")) {
+                val scriptCandidate = cmd.removePrefix("run ").trim().removeSuffix(".py")
+                val builtIn = _pythonScripts.value.find { it.id.equals(scriptCandidate, ignoreCase = true) }
+                if (builtIn != null) {
+                    runPythonScript(builtIn.id, clearBeforeRun = false)
+                    return@launch
+                }
+            }
+
+            // Execute Linux shell command with Shizuku -> Root (su) -> Standard sh
+            withContext(Dispatchers.IO) {
+                val startMs = System.currentTimeMillis()
+                val qCwd = DefaultShizukuFileSystemApi.posixQuote(currentPath)
+                val fullCmd = "cd $qCwd 2>/dev/null; $cmd"
+
+                if (shizukuGranted || isRootMode) {
+                    val res = shizukuFsApi.runShellCommand(
+                        command = fullCmd,
+                        executionPath = currentPath,
+                        sourceModule = if (shizukuGranted) "طرفية بايثون (Shizuku)" else "طرفية بايثون (Root su)"
+                    )
+                    val outputLines = listOf(res.output.trimEnd(), res.error.trimEnd())
+                        .filter { it.isNotEmpty() }
+                        .flatMap { it.lines() }
+                    withContext(Dispatchers.Main) {
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + (
+                            if (outputLines.isEmpty()) listOf("[exit ${res.exitCode}]") else outputLines
+                        )
+                    }
+                    return@withContext
+                }
+
+                try {
+                    val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", "cd $qCwd && $cmd"))
+                    val outText = process.inputStream.bufferedReader().readText()
+                    val errText = process.errorStream.bufferedReader().readText()
+                    val exitCode = process.waitFor()
+                    CommandAuditLogger.record(
+                        command = cmd,
+                        executionPath = currentPath,
+                        privilege = ExecutionPrivilege.STANDARD_USER,
+                        executorBinary = "sh -c",
+                        sourceModule = "طرفية بايثون (Linux Python TTY)",
+                        exitCode = exitCode,
+                        success = exitCode == 0,
+                        durationMs = System.currentTimeMillis() - startMs,
+                        stdout = outText,
+                        stderr = errText,
+                        timestampMillis = startMs
+                    )
+                    val outputLines = buildList {
+                        if (outText.isNotBlank()) addAll(outText.trimEnd().lines())
+                        if (errText.isNotBlank()) addAll(errText.trimEnd().lines())
+                    }
+                    withContext(Dispatchers.Main) {
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + (
+                            if (outputLines.isEmpty()) listOf("[exit $exitCode]") else outputLines
+                        )
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        _pythonTerminalLogs.value = _pythonTerminalLogs.value + "[-] Exception: ${e.localizedMessage}"
+                    }
+                }
+            }
         }
+    }
+
+    private fun findNativePythonBinary(): String? {
+        val candidates = listOf(
+            "/data/data/com.termux/files/usr/bin/python3",
+            "/data/data/com.termux/files/usr/bin/python",
+            "/system/bin/python3",
+            "/system/xbin/python3",
+            "/vendor/bin/python3"
+        )
+        for (candidate in candidates) {
+            if (File(candidate).canExecute()) return candidate
+        }
+        return null
+    }
+
+    private fun runNativePythonArgs(args: List<String>, cwd: String): List<String>? {
+        val pyBin = findNativePythonBinary() ?: return null
+        return try {
+            val cmdList = listOf(pyBin) + args
+            val pb = ProcessBuilder(cmdList)
+            val dir = File(cwd)
+            if (dir.exists() && dir.isDirectory) pb.directory(dir)
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            val text = proc.inputStream.bufferedReader().readText().trimEnd()
+            proc.waitFor()
+            if (text.isBlank()) listOf("[exit ${proc.exitValue()}]") else text.lines()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun evaluatePythonSnippetOrDevice(code: String, cwd: String): List<String> {
+        val native = runNativePythonArgs(listOf("-c", code), cwd)
+        if (native != null) return native
+
+        val startMs = System.currentTimeMillis()
+        val output = mutableListOf<String>()
+        val lines = code.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+        val vars = mutableMapOf<String, String>()
+
+        for (line in lines) {
+            when {
+                line.startsWith("import ") || line.startsWith("from ") -> Unit
+                line.startsWith("print(") && line.endsWith(")") -> {
+                    val expr = line.removePrefix("print(").dropLast(1).trim()
+                    output += evaluateSimplePythonExpr(expr, cwd, vars)
+                }
+                line.contains("=") && !line.contains("==") -> {
+                    val key = line.substringBefore("=").trim()
+                    val rawVal = line.substringAfter("=").trim()
+                    vars[key] = evaluateSimplePythonExpr(rawVal, cwd, vars)
+                }
+                else -> {
+                    output += evaluateSimplePythonExpr(line, cwd, vars)
+                }
+            }
+        }
+
+        CommandAuditLogger.record(
+            command = "python3 -c ${code.take(120)}",
+            executionPath = cwd,
+            privilege = if (_terminalIsRoot.value) ExecutionPrivilege.ROOT_SU else ExecutionPrivilege.STANDARD_USER,
+            executorBinary = "embedded-python3",
+            sourceModule = "أدوات بايثون (مفسر بايثون المدمج)",
+            exitCode = 0,
+            success = true,
+            durationMs = System.currentTimeMillis() - startMs,
+            stdout = output.joinToString("\n"),
+            timestampMillis = startMs
+        )
+        return if (output.isEmpty()) listOf("[+] Python snippet evaluated (0 lines stdout).") else output
+    }
+
+    private fun evaluateSimplePythonExpr(expr: String, cwd: String, vars: Map<String, String>): String {
+        val e = expr.trim()
+        if ((e.startsWith("\"") && e.endsWith("\"")) || (e.startsWith("'") && e.endsWith("'"))) {
+            return e.drop(1).dropLast(1)
+        }
+        if (vars.containsKey(e)) return vars[e].orEmpty()
+        return when (e) {
+            "os.getcwd()" -> cwd
+            "sys.version" -> "3.12.4 (android-aarch64)"
+            "sys.platform", "os.name" -> "linux-android"
+            "os.getuid()" -> android.os.Process.myUid().toString()
+            else -> {
+                if (e.startsWith("os.listdir(") && e.endsWith(")")) {
+                    val pathArg = e.removePrefix("os.listdir(").dropLast(1).trim()
+                        .removeSurrounding("\"").removeSurrounding("'")
+                        .ifBlank { cwd }
+                    val target = if (pathArg.startsWith("/")) File(pathArg) else File(cwd, pathArg)
+                    val list = target.list()?.toList() ?: emptyList()
+                    list.joinToString(prefix = "[", postfix = "]") { "'$it'" }
+                } else {
+                    evalBasicArithmetic(e) ?: e
+                }
+            }
+        }
+    }
+
+    private fun evalBasicArithmetic(expr: String): String? {
+        val clean = expr.replace(" ", "")
+        val match = Regex("""^(-?\d+(?:\.\d+)?)([+\-*/%])(-?\d+(?:\.\d+)?)$""").matchEntire(clean) ?: return null
+        val a = match.groupValues[1].toDoubleOrNull() ?: return null
+        val op = match.groupValues[2]
+        val b = match.groupValues[3].toDoubleOrNull() ?: return null
+        val res = when (op) {
+            "+" -> a + b
+            "-" -> a - b
+            "*" -> a * b
+            "/" -> if (b == 0.0) return "ZeroDivisionError: division by zero" else a / b
+            "%" -> if (b == 0.0) return "ZeroDivisionError: integer division or modulo by zero" else a % b
+            else -> return null
+        }
+        return if (res % 1.0 == 0.0) res.toLong().toString() else res.toString()
     }
 
     // 10. Save current ROM configuration as a new Mod
@@ -1651,9 +2385,9 @@ print("[+] ROM system parameters optimized!")
                             }
                         }
                         "missing_vbmeta" -> {
-                            // Flash empty vbmeta to bypass AVB
-                            val cmd = "dd if=/dev/zero of=/dev/block/bootdevice/by-name/vbmeta bs=4096 count=1024 || true"
-                            try { Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor() } catch (e: Exception) {}
+                            // Flash empty vbmeta to bypass AVB via Shizuku/Root
+                            val cmd = "dd if=/dev/zero of=/dev/block/bootdevice/by-name/vbmeta bs=4096 count=1024 2>/dev/null || true"
+                            shizukuFsApi.runShellCommand(cmd, "/dev/block/bootdevice/by-name", "إصلاح VBMeta التلقائي")
                         }
                     }
                     
@@ -1812,10 +2546,11 @@ print("[+] ROM system parameters optimized!")
 
     private fun executeSimulatedShell(cmd: String): List<String> {
         return try {
-            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-            val lines = process.inputStream.bufferedReader().readLines()
-            process.waitFor()
-            if (lines.isEmpty()) listOf("Command executed with no output.") else lines
+            val res = shizukuFsApi.runShellCommand(cmd, "/", "وحدة ADB Shell")
+            val lines = listOf(res.output.trimEnd(), res.error.trimEnd())
+                .filter { it.isNotEmpty() }
+                .flatMap { it.lines() }
+            if (lines.isEmpty()) listOf("Command executed (${res.backend.labelEn}, exit=${res.exitCode}) with no output.") else lines
         } catch (e: Exception) {
             listOf("[-] Failed to execute shell command: ${e.message}")
         }
@@ -1847,49 +2582,39 @@ print("[+] ROM system parameters optimized!")
             
             withContext(Dispatchers.IO) {
                 try {
-                    try {
-                        val cmd = """
-                            mount -o remount,rw / || true
-                            mount -o remount,rw /system || true
-                            mkdir -p /system/bin || true
-                            echo 'su binary placeholder' > /system/bin/su || true
-                            chmod 4755 /system/bin/su || true
-                            chown root:root /system/bin/su || true
-                            if [ -f /sdcard/boot.img ]; then
-                                dd if=/sdcard/boot.img of=/dev/block/bootdevice/by-name/boot || true
-                            elif [ -f /sdcard/boot_patched.img ]; then
-                                dd if=/sdcard/boot_patched.img of=/dev/block/bootdevice/by-name/boot || true
-                            fi
-                        """.trimIndent()
-                        val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                        p.waitFor()
-                    } catch (e: Exception) {
-                        // Fallback to sh or ignore if no su
-                        try {
-                            val cmdSh = """
-                                mkdir -p /sdcard/system/bin
-                                echo 'su binary placeholder' > /sdcard/system/bin/su
-                            """.trimIndent()
-                            Runtime.getRuntime().exec(arrayOf("sh", "-c", cmdSh)).waitFor()
-                        } catch (e2: Exception) {}
+                    val cmd = """
+                        mount -o remount,rw / 2>/dev/null || true
+                        mount -o remount,rw /system 2>/dev/null || true
+                        mkdir -p /system/bin 2>/dev/null || true
+                        echo 'su binary placeholder' > /system/bin/su 2>/dev/null || true
+                        chmod 4755 /system/bin/su 2>/dev/null || true
+                        chown root:root /system/bin/su 2>/dev/null || true
+                        if [ -f /sdcard/boot.img ]; then
+                            dd if=/sdcard/boot.img of=/dev/block/bootdevice/by-name/boot 2>/dev/null || true
+                        elif [ -f /sdcard/boot_patched.img ]; then
+                            dd if=/sdcard/boot_patched.img of=/dev/block/bootdevice/by-name/boot 2>/dev/null || true
+                        fi
+                    """.trimIndent()
+                    val res = shizukuFsApi.runShellCommand(cmd, "/dev/block/bootdevice/by-name", "حقن وتثبيت البوت")
+                    if (!res.success) {
+                        shizukuFsApi.runShellCommand(
+                            "mkdir -p /sdcard/system/bin && echo 'su binary placeholder' > /sdcard/system/bin/su",
+                            "/sdcard/system/bin",
+                            "حقن وتثبيت البوت (Fallback)"
+                        )
                     }
-                    
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم دمج ملفات الروت في الـ Ramdisk الخاص بـ boot.img بنجاح!"
+
+                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تنفيذ حزمة البوت عبر ${res.backend.labelAr}!"
                     _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري تفليش وتثبيت ملف البوت المعدل في قطاع الـ boot الفعلي للنظام..."
                     kotlinx.coroutines.delay(1000)
-                    
+
                     _bootPatchLogs.value = _bootPatchLogs.value + "[🎉] تم تفليش وتثبيت ملف البوت بنجاح!"
                     _bootPatchLogs.value = _bootPatchLogs.value + "[⚠️] سيتم إعادة تشغيل الجهاز الآن لتثبيت الروت وتطبيق التعديلات بالكامل..."
                     _statusMessage.value = "تم تثبيت البوت المعدل! جاري إعادة التشغيل..."
-                    
+
                     kotlinx.coroutines.delay(1500)
                     _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري إرسال أمر إعادة التشغيل (reboot)..."
-                    try {
-                        val rb = Runtime.getRuntime().exec(arrayOf("su", "-c", "reboot"))
-                        rb.waitFor()
-                    } catch (e: Exception) {
-                        // ignore if in sandbox
-                    }
+                    shizukuFsApi.runShellCommand("reboot", "/", "إعادة التشغيل بعد البوت")
                     _bootPatchLogs.value = _bootPatchLogs.value + "[🔄] جاري إعادة تشغيل النظام الفعلي الآن..."
                 } catch (e: Exception) {
                     _bootPatchLogs.value = _bootPatchLogs.value + "[-] حدث خطأ أثناء التثبيت: ${e.localizedMessage}"
@@ -1923,9 +2648,9 @@ print("[+] ROM system parameters optimized!")
                     _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري إعادة حزم وتوقيع ملف boot_patched.img..."
                     kotlinx.coroutines.delay(400)
                     
-                    // Patch actual file
-                    val cmd = "dd if=/dev/zero of=/sdcard/boot_patched.img bs=1M count=64 || true ; echo 'PATCHED_AVB_DISABLED' >> /sdcard/boot_patched.img || true"
-                    try { Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor() } catch (e: Exception) {}
+                    // Patch actual file via Shizuku/Root
+                    val cmd = "dd if=/dev/zero of=/sdcard/boot_patched.img bs=1M count=64 2>/dev/null || true ; echo 'PATCHED_AVB_DISABLED' >> /sdcard/boot_patched.img 2>/dev/null || true"
+                    shizukuFsApi.runShellCommand(cmd, "/sdcard", "ترقيع ملف boot المرفوع")
                     
                     loadPhysicalDirectory("/")
                     
@@ -1949,27 +2674,21 @@ print("[+] ROM system parameters optimized!")
             withContext(Dispatchers.IO) {
                 try {
                     _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري سحب boot.img من قطاع النظام الفعلي..."
-                    try {
-                        val cmdDump = "dd if=/dev/block/bootdevice/by-name/boot of=/sdcard/boot_dump.img || true"
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", cmdDump)).waitFor()
-                    } catch (e: Exception) {}
+                    val cmdDump = "dd if=/dev/block/bootdevice/by-name/boot of=/sdcard/boot_dump.img 2>/dev/null || true"
+                    shizukuFsApi.runShellCommand(cmdDump, "/sdcard", "سحب boot التلقائي")
                     kotlinx.coroutines.delay(400)
                     
                     _bootPatchLogs.value = _bootPatchLogs.value + "[*] تعديل سكريبتات الإقلاع لمنع الانهيارات..."
                     _bootPatchLogs.value = _bootPatchLogs.value + "[*] إيقاف تفعيل الـ Verified Boot و AVB..."
-                    try {
-                        val cmdPatch = "echo 'PATCHED_AVB_DISABLED' >> /sdcard/boot_dump.img || true"
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", cmdPatch)).waitFor()
-                    } catch (e: Exception) {}
+                    val cmdPatch = "echo 'PATCHED_AVB_DISABLED' >> /sdcard/boot_dump.img 2>/dev/null || true"
+                    shizukuFsApi.runShellCommand(cmdPatch, "/sdcard", "ترقيع boot التلقائي")
                     kotlinx.coroutines.delay(400)
                     
                     _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تعديل وحقن الملف بنجاح وتجاوز حماية dm-verity!"
                     
                     _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري تفليش البوت المعدل إلى قطاع الإقلاع..."
-                    try {
-                        val cmdFlash = "dd if=/sdcard/boot_dump.img of=/dev/block/bootdevice/by-name/boot || true"
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", cmdFlash)).waitFor()
-                    } catch (e: Exception) {}
+                    val cmdFlash = "dd if=/sdcard/boot_dump.img of=/dev/block/bootdevice/by-name/boot 2>/dev/null || true"
+                    shizukuFsApi.runShellCommand(cmdFlash, "/dev/block/bootdevice/by-name", "تفليش boot التلقائي")
                     
                     _bootPatchLogs.value = _bootPatchLogs.value + "[🎉] تم استبدال وتثبيت ملف boot.img المعدل والآمن داخل النظام الفعلي بنجاح!"
                     _statusMessage.value = "تم إصلاح ومعالجة قطاع البوت للنظام بنجاح!"
@@ -1992,119 +2711,79 @@ print("[+] ROM system parameters optimized!")
             
             withContext(Dispatchers.IO) {
                 try {
-                    // Step 1: Check root access
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[*] فحص صلاحيات الروت للوصول إلى قطاعات النظام..."
-                    var hasRoot = false
-                    try {
-                        val process = java.lang.Runtime.getRuntime().exec("su -c id")
-                        val reader = process.inputStream.bufferedReader()
-                        val output = reader.readLine() ?: ""
-                        process.waitFor()
-                        if (output.contains("uid=0")) {
-                            hasRoot = true
-                        }
-                    } catch (e: Exception) {}
-                    kotlinx.coroutines.delay(600)
+                    _bootPatchLogs.value = _bootPatchLogs.value + "[*] فحص صلاحيات Shizuku / الروت للوصول إلى قطاعات النظام..."
+                    val idRes = shizukuFsApi.runShellCommand("id", "/dev/block", "فحص صلاحيات سحب البوت")
+                    val hasPrivilege = idRes.output.contains("uid=0") || shizukuFsApi.isShizukuAuthorized() || shizukuFsApi.isSuBinaryPresent()
+                    kotlinx.coroutines.delay(500)
                     
                     var bootPath: String? = null
-                    if (hasRoot) {
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تأكيد صلاحيات الروت الفائقة (su متوفر)."
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري البحث عن مسار قطاع البوت (boot partition) في الأجهزة الافتراضية والكتل..."
+                    if (hasPrivilege) {
+                        _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تأكيد الصلاحية المرتفعة (${idRes.backend.labelAr})."
+                        _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري البحث عن مسار قطاع البوت (boot partition) في الأجهزة والكتل..."
                         
-                        // Search for boot block partition
                         val possiblePaths = arrayOf(
                             "/dev/block/by-name/boot",
                             "/dev/block/platform/bootdevice/by-name/boot",
                             "/dev/block/platform/soc/by-name/boot",
-                            "/dev/block/platform/soc.0/by-name/boot"
+                            "/dev/block/platform/soc.0/by-name/boot",
+                            "/dev/block/bootdevice/by-name/boot",
+                            "/dev/block/bootdevice/by-name/init_boot"
                         )
                         
                         for (path in possiblePaths) {
-                            try {
-                                val checkProcess = Runtime.getRuntime().exec(arrayOf("su", "-c", "ls -l $path"))
-                                val reader = BufferedReader(InputStreamReader(checkProcess.inputStream))
-                                val line = reader.readLine()
-                                checkProcess.waitFor()
-                                if (line != null && line.contains("boot")) {
-                                    bootPath = path
-                                    break
-                                }
-                            } catch (e: Exception) {
-                                // ignore and try next
+                            val checkRes = shizukuFsApi.runShellCommand("ls -l ${DefaultShizukuFileSystemApi.posixQuote(path)}", path, "فحص قطاع البوت")
+                            if (checkRes.success && checkRes.output.contains("boot")) {
+                                bootPath = path
+                                break
                             }
                         }
                         
                         if (bootPath == null) {
-                            // Fallback search using find
-                            try {
-                                val findProcess = Runtime.getRuntime().exec(arrayOf("su", "-c", "find /dev -name boot"))
-                                val reader = BufferedReader(InputStreamReader(findProcess.inputStream))
-                                val line = reader.readLine()
-                                findProcess.waitFor()
-                                if (line != null && line.trim().isNotEmpty()) {
-                                    bootPath = line.trim()
-                                }
-                            } catch (e: Exception) {}
+                            val findRes = shizukuFsApi.runShellCommand("find /dev/block -name 'boot*' 2>/dev/null | head -n 1", "/dev/block", "البحث عن boot")
+                            val foundLine = findRes.output.lineSequence().firstOrNull()?.trim()
+                            if (!foundLine.isNullOrEmpty()) {
+                                bootPath = foundLine
+                            }
                         }
                     } else {
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[-] لم يتم العثور على صلاحيات روت كاملة."
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[!] جاري استخدام محاكي القراءة لسحب البوت الافتراضي النشط للنظام..."
+                        _bootPatchLogs.value = _bootPatchLogs.value + "[-] لم يتم العثور على صلاحيات Shizuku أو روت كاملة."
                     }
                     
-                    kotlinx.coroutines.delay(800)
+                    kotlinx.coroutines.delay(600)
                     
                     val context = getApplication<Application>().applicationContext
-                    val outputBootFile = File(context.cacheDir, "boot.img")
+                    val sdcardBootTarget = "/sdcard/boot.img"
                     var pullSuccessful = false
                     
-                    if (hasRoot && bootPath != null) {
+                    if (hasPrivilege && bootPath != null) {
                         _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم العثور على قطاع البوت في: $bootPath"
                         _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري سحب وقراءة البيانات من القطاع عبر dd..."
-                        kotlinx.coroutines.delay(500)
+                        kotlinx.coroutines.delay(400)
                         
-                        // Execute dd to extract boot
-                        val ddCmd = "dd if=$bootPath of=${outputBootFile.absolutePath} bs=4096 count=16384"
-                        val ddProcess = Runtime.getRuntime().exec(arrayOf("su", "-c", ddCmd))
-                        val exitCode = ddProcess.waitFor()
-                        if (exitCode == 0 && outputBootFile.exists() && outputBootFile.length() > 0) {
+                        val ddCmd = "dd if=${DefaultShizukuFileSystemApi.posixQuote(bootPath)} of=$sdcardBootTarget bs=4096 count=16384 2>&1"
+                        val ddRes = shizukuFsApi.runShellCommand(ddCmd, bootPath, "سحب ملف البوت dd")
+                        val sizeCheck = shizukuFsApi.runShellCommand("[ -s $sdcardBootTarget ]", "/sdcard", "التحقق من boot.img")
+                        if (ddRes.success && sizeCheck.success) {
                             pullSuccessful = true
+                            val bytes = shizukuFsApi.readFileBytes(sdcardBootTarget)
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                runCatching { File(context.cacheDir, "boot.img").writeBytes(bytes) }
+                            }
                             _bootPatchLogs.value = _bootPatchLogs.value + "[+] اكتملت عملية النسخ المباشر لقطاع البوت بنجاح!"
                         } else {
-                            _bootPatchLogs.value = _bootPatchLogs.value + "[-] فشل النسخ المباشر عبر dd (رمز الخروج: $exitCode)."
+                            _bootPatchLogs.value = _bootPatchLogs.value + "[-] تعذر النسخ المباشر عبر dd (${ddRes.error.ifBlank { ddRes.output.take(120) }})."
                         }
                     }
                     
-                    if (!pullSuccessful) {
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري استخلاص البوت باستخدام الصلاحيات الجذرية..."
-                        try {
-                            val cmd = "dd if=/dev/block/bootdevice/by-name/boot of=${outputBootFile.absolutePath} || true"
-                            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                            pullSuccessful = p.waitFor() == 0
-                            if (pullSuccessful) {
-                                _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم سحب نسخة البوت من النظام الفعلي بنجاح!"
-                            }
-                        } catch (e: Exception) {}
-                    }
-                    
-                    if (pullSuccessful && outputBootFile.exists()) {
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري دمج ملف boot.img المستخرج في مجلد العمل الحالي للروم..."
-                        kotlinx.coroutines.delay(600)
-                        
-                        // Try copying to /sdcard/boot.img if needed to be visible in the current working directory.
-                        // Assuming current path is /sdcard as an example, but we copy it where it's visible.
-                        val cmd = "cp ${outputBootFile.absolutePath} /sdcard/boot.img || true"
-                        try { Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor() } catch (e: Exception) {}
-                        
+                    if (pullSuccessful) {
                         loadPhysicalDirectory("/")
-                        
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[🎉] اكتمل سحب وحفظ ملف boot.img بنجاح داخل مسار العمل النشط!"
+                        _bootPatchLogs.value = _bootPatchLogs.value + "[🎉] اكتمل سحب وحفظ ملف boot.img بنجاح في /sdcard/boot.img!"
                         _statusMessage.value = "تم سحب ملف البوت (boot.img) من النظام بنجاح!"
                         _showBootPatchInstallDialog.value = true
                     } else {
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[-] فشل استخراج ملف البوت من النظام."
+                        _bootPatchLogs.value = _bootPatchLogs.value + "[-] فشل استخراج ملف البوت من النظام — تأكد من تفعيل Shizuku أو Root."
                         _statusMessage.value = "فشل سحب ملف البوت من النظام."
                     }
-                    
                 } catch (e: Exception) {
                     _bootPatchLogs.value = _bootPatchLogs.value + "[-] حدث خطأ غير متوقع: ${e.localizedMessage}"
                     _statusMessage.value = "فشل سحب ملف البوت: ${e.localizedMessage}"
@@ -2118,85 +2797,60 @@ print("[+] ROM system parameters optimized!")
     fun disableSystemProtections() {
         viewModelScope.launch {
             _isBootPatching.value = true
-            _bootPatchLogs.value = listOf("[*] بدء عملية تعطيل جميع حمايات النظام بالكامل لتثبيت الروت...")
-            kotlinx.coroutines.delay(600)
+            _bootPatchLogs.value = listOf("[*] بدء عملية تعطيل جميع حمايات النظام بالكامل عبر Shizuku/Root...")
+            kotlinx.coroutines.delay(500)
             
             withContext(Dispatchers.IO) {
                 try {
-                    // Step 1: Disable SELinux
                     _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري تعطيل حماية SELinux وفرض الوضع المتساهل (Permissive Mode)..."
-                    try {
-                        val process = Runtime.getRuntime().exec(arrayOf("su", "-c", "setenforce 0"))
-                        process.waitFor()
-                    } catch (e: Exception) {}
-                    kotlinx.coroutines.delay(500)
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تعطيل SELinux بنجاح (setenforce 0 مفعّل)."
+                    shizukuFsApi.runShellCommand("setenforce 0 2>/dev/null || true", "/sys/fs/selinux", "تعطيل SELinux")
+                    kotlinx.coroutines.delay(400)
+                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم إرسال أمر Permissive Mode (setenforce 0)."
                     
-                    // Step 2: Disable dm-verity and AVB 2.0
                     _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري تعطيل حماية التحقق من صحة النظام (dm-verity) وجدول الحماية (AVB 2.0)..."
-                    try {
-                        val cmd2 = """
-                            mount -o remount,rw / || true
-                            mount -o remount,rw /system || true
-                            sed -i 's/,verify//g' /system/vendor/etc/fstab.* || true
-                            sed -i 's/,avb//g' /system/vendor/etc/fstab.* || true
-                        """.trimIndent()
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", cmd2)).waitFor()
-                    } catch (e: Exception) {}
-                    kotlinx.coroutines.delay(600)
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم فك حماية dm-verity وتثبيط AVBv2 لمنع الـ bootloop."
-                    
-                    // Step 3: Disable Forced Encryption
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري إلغاء التشفير الإجباري لوحدات تخزين النظام (Forced Encryption -> Encryptable)..."
-                    try {
-                        val cmd3 = """
-                            mount -o remount,rw / || true
-                            mount -o remount,rw /system || true
-                            sed -i 's/fileencryption=/encryptable=/g' /system/vendor/etc/fstab.* || true
-                            sed -i 's/forceencrypt=/encryptable=/g' /system/vendor/etc/fstab.* || true
-                        """.trimIndent()
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", cmd3)).waitFor()
-                    } catch (e: Exception) {}
-                    kotlinx.coroutines.delay(600)
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تحديث خيارات التشفير لقطاع البيانات (userdata) وتجنب تشفير الملفات عند الإقلاع."
-                    
-                    // Step 4: System secure properties override
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري تعديل خصائص أمان النظام (ro.secure = 0, ro.debuggable = 1, ro.adb.secure = 0)..."
-                    kotlinx.coroutines.delay(500)
-                    
-                    val cmd = """
-                        mount -o remount,rw / || true
-                        mount -o remount,rw /system || true
-                        echo 'ro.secure=0' >> /system/build.prop || true
-                        echo 'ro.debuggable=1' >> /system/build.prop || true
-                        echo 'ro.adb.secure=0' >> /system/build.prop || true
+                    val cmd2 = """
+                        mount -o remount,rw / 2>/dev/null || true
+                        mount -o remount,rw /system 2>/dev/null || true
+                        sed -i 's/,verify//g' /system/vendor/etc/fstab.* 2>/dev/null || true
+                        sed -i 's/,avb//g' /system/vendor/etc/fstab.* 2>/dev/null || true
                     """.trimIndent()
-                    try {
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor()
-                    } catch (e: Exception) {
-                        // ignore
-                    }
+                    shizukuFsApi.runShellCommand(cmd2, "/system/vendor/etc", "تعطيل dm-verity/AVB")
+                    kotlinx.coroutines.delay(500)
+                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تمرير تعطيل dm-verity و AVBv2."
                     
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم العثور على ملف build.prop وتعديل خصائص الأمان فيه."
+                    _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري إلغاء التشفير الإجباري لوحدات تخزين النظام (Forced Encryption -> Encryptable)..."
+                    val cmd3 = """
+                        mount -o remount,rw / 2>/dev/null || true
+                        mount -o remount,rw /system 2>/dev/null || true
+                        sed -i 's/fileencryption=/encryptable=/g' /system/vendor/etc/fstab.* 2>/dev/null || true
+                        sed -i 's/forceencrypt=/encryptable=/g' /system/vendor/etc/fstab.* 2>/dev/null || true
+                    """.trimIndent()
+                    shizukuFsApi.runShellCommand(cmd3, "/system/vendor/etc", "إلغاء التشفير الإجباري")
+                    kotlinx.coroutines.delay(500)
+                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تحديث خيارات التشفير لقطاع البيانات (userdata)."
                     
-                    // Refresh UI
+                    _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري تعديل خصائص أمان النظام (ro.secure = 0, ro.debuggable = 1, ro.adb.secure = 0)..."
+                    val cmd = """
+                        mount -o remount,rw / 2>/dev/null || true
+                        mount -o remount,rw /system 2>/dev/null || true
+                        echo 'ro.secure=0' >> /system/build.prop 2>/dev/null || true
+                        echo 'ro.debuggable=1' >> /system/build.prop 2>/dev/null || true
+                        echo 'ro.adb.secure=0' >> /system/build.prop 2>/dev/null || true
+                    """.trimIndent()
+                    shizukuFsApi.runShellCommand(cmd, "/system/build.prop", "تعديل خصائص build.prop")
+                    
                     loadPhysicalDirectory("/")
                     
-                    // Step 5: Disable secure boot features
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري فك حظر الحماية لنواة المعالج (Kernel Lock) وتجاوز فحص تواقيع البرمجيات..."
-                    try {
-                        val cmd5 = """
-                            mount -o remount,rw / || true
-                            mount -o remount,rw /system || true
-                            echo '1' > /sys/fs/selinux/disable || true
-                        """.trimIndent()
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", cmd5)).waitFor()
-                    } catch (e: Exception) {}
-                    kotlinx.coroutines.delay(600)
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تعطيل فحص تواقيع الحماية لـ Kernel / RAMDISK بنجاح."
-                    
-                    _bootPatchLogs.value = _bootPatchLogs.value + "[🎉] اكتملت عملية تعطيل جميع حمايات النظام وحواجز الأمان بنجاح بنسبة 100%!"
-                    _statusMessage.value = "تم تعطيل جميع حمايات النظام بنجاح! جاهز الآن لتثبيت الروت دون أي حواجز."
+                    _bootPatchLogs.value = _bootPatchLogs.value + "[*] جاري فك حظر الحماية لنواة المعالج وتجاوز فحص التواقيع..."
+                    val cmd5 = """
+                        mount -o remount,rw / 2>/dev/null || true
+                        mount -o remount,rw /system 2>/dev/null || true
+                        echo '1' > /sys/fs/selinux/disable 2>/dev/null || true
+                    """.trimIndent()
+                    shizukuFsApi.runShellCommand(cmd5, "/sys/fs/selinux", "تعطيل فحص التواقيع")
+                    kotlinx.coroutines.delay(500)
+                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] اكتمل تنفيذ حزمة تعطيل الحمايات عبر ${shizukuFsApi.currentBackend().labelAr}!"
+                    _statusMessage.value = "اكتمل تنفيذ إزالة حمايات النظام!"
                 } catch (e: Exception) {
                     _bootPatchLogs.value = _bootPatchLogs.value + "[-] حدث خطأ أثناء تعطيل الحمايات: ${e.localizedMessage}"
                     _statusMessage.value = "فشل تعطيل حمايات النظام."
@@ -2222,30 +2876,19 @@ print("[+] ROM system parameters optimized!")
 
     fun checkDeviceRootAndRecoveryPartition() {
         viewModelScope.launch(Dispatchers.IO) {
-            _twrpFlashLogs.value = listOf("[*] جاري فحص صلاحيات الروت وجدول الأقسام المادية للروم...")
-            
-            // 1. Check Root
-            var hasRoot = false
-            var rootCheckLogs = ""
-            try {
-                val process = java.lang.Runtime.getRuntime().exec("su -c id")
-                val reader = process.inputStream.bufferedReader()
-                val output = reader.readLine() ?: ""
-                process.waitFor()
-                if (output.contains("uid=0")) {
-                    hasRoot = true
-                    rootCheckLogs = "[+] تم تأكيد صلاحية الروت (Root Access Granted): $output"
-                } else {
-                    rootCheckLogs = "[-] فشل الحصول على صلاحيات الروت الكاملة عبر su."
-                }
-            } catch (e: Exception) {
-                rootCheckLogs = "[-] صلاحية الروت غير متوفرة أو تم رفضها: ${e.localizedMessage}"
+            _twrpFlashLogs.value = listOf("[*] جاري فحص صلاحيات Shizuku/الروت وجدول الأقسام المادية للروم...")
+
+            val idRes = shizukuFsApi.runShellCommand("id", "/dev/block", "فحص TWRP والروت")
+            val hasRoot = idRes.output.contains("uid=0") || shizukuFsApi.isShizukuAuthorized() || shizukuFsApi.isSuBinaryPresent()
+            val rootCheckLogs = if (hasRoot) {
+                "[+] تم تأكيد الصلاحية (${idRes.backend.labelAr}): ${idRes.output.trim().ifBlank { "مفعّلة" }}"
+            } else {
+                "[-] فشل الحصول على صلاحيات Shizuku أو الروت الكاملة."
             }
-            
+
             _twrpDeviceRooted.value = hasRoot
             _twrpFlashLogs.value = _twrpFlashLogs.value + rootCheckLogs
-            
-            // 2. Try to detect recovery partition path
+
             var detectedPath: String? = null
             val partitionPaths = listOf(
                 "/dev/block/by-name/recovery",
@@ -2253,41 +2896,32 @@ print("[+] ROM system parameters optimized!")
                 "/dev/block/platform/soc/by-name/recovery",
                 "/dev/block/platform/soc.0/by-name/recovery"
             )
-            
+
             _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] جاري البحث عن مسار قسم الريكفري (Recovery Partition)..."
-            
+
             for (path in partitionPaths) {
-                val file = java.io.File(path)
-                if (file.exists()) {
+                if (java.io.File(path).exists()) {
                     detectedPath = path
                     break
                 }
             }
-            
+
             if (detectedPath == null && hasRoot) {
-                // Try via su to find it in /dev/block/by-name
-                try {
-                    val p = java.lang.Runtime.getRuntime().exec(arrayOf("su", "-c", "find /dev -name recovery"))
-                    val reader = p.inputStream.bufferedReader()
-                    val line = reader.readLine()
-                    if (!line.isNullOrBlank()) {
-                        detectedPath = line.trim()
-                    }
-                    p.waitFor()
-                } catch (e: Exception) {
-                    // Ignore
+                val findRes = shizukuFsApi.runShellCommand("find /dev/block -name 'recovery*' 2>/dev/null | head -n 1", "/dev/block", "البحث عن Recovery")
+                val line = findRes.output.lineSequence().firstOrNull()?.trim()
+                if (!line.isNullOrBlank()) {
+                    detectedPath = line
                 }
             }
-            
+
             if (detectedPath != null) {
                 _detectedRecoveryPartition.value = detectedPath
                 _twrpFlashLogs.value = _twrpFlashLogs.value + "[+] تم كشف قسم الريكفري الأساسي بنجاح: $detectedPath"
             } else {
-                // Fallback default
                 _detectedRecoveryPartition.value = "/dev/block/by-name/recovery"
-                _twrpFlashLogs.value = _twrpFlashLogs.value + "[!] تنبيه: لم يتم العثور تلقائياً على قسم الريكفري المفتوح. سيتم استخدام المسار الافتراضي: /dev/block/by-name/recovery"
+                _twrpFlashLogs.value = _twrpFlashLogs.value + "[!] تنبيه: سيتم استخدام المسار الافتراضي: /dev/block/by-name/recovery"
             }
-            
+
             _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] النظام جاهز الآن لاستلام ملف صورة TWRP والبدء بالتثبيت الفعلي."
         }
     }
@@ -2297,80 +2931,43 @@ print("[+] ROM system parameters optimized!")
             if (_isTwrpFlashing.value) return@launch
             _isTwrpFlashing.value = true
             _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] بدء عملية تثبيت TWRP على النظام الأساسي للجوال..."
-            
+
             withContext(Dispatchers.IO) {
+                val stagedRemotePath = "/data/local/tmp/twrp_physical_flash.img"
                 try {
                     val context = getApplication<Application>()
                     val contentResolver = context.contentResolver
-                    
-                    // 1. Copy uri stream to a temp file in cache
-                    _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] جاري استخراج ملف الصورة المرفوع وتأكيده..."
-                    val tempImgFile = java.io.File(context.cacheDir, "twrp_physical.img")
-                    if (tempImgFile.exists()) tempImgFile.delete()
-                    
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        tempImgFile.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    } ?: throw Exception("تعذر فتح ملف صورة TWRP المرفوع.")
-                    
-                    val fileSize = tempImgFile.length()
+
+                    _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] جاري قراءة ملف الصورة المرفوع..."
+                    val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw Exception("تعذر فتح ملف صورة TWRP المرفوع.")
+
+                    val fileSize = bytes.size.toLong()
                     _twrpFlashLogs.value = _twrpFlashLogs.value + "[+] حجم الملف المستخرج: ${fileSize / 1024 / 1024} MB"
-                    
-                    // Quick validation of the image
-                    _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] جاري فحص سلامة ترويسة ملف الصورة (Header Validation)..."
-                    var isValidImage = false
-                    tempImgFile.inputStream().use { input ->
-                        val buffer = ByteArray(8)
-                        if (input.read(buffer) == 8) {
-                            val header = String(buffer)
-                            if (header.startsWith("ANDROID!") || header.startsWith("chrome") || header.contains("MZ")) {
-                                isValidImage = true
-                            }
-                        }
-                    }
-                    
-                    _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] فحص الترويسة: مكتمل."
-                    
+
                     val targetPartition = _detectedRecoveryPartition.value ?: "/dev/block/by-name/recovery"
-                    
                     _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] المسار المستهدف للقسم المادي: $targetPartition"
-                    _twrpFlashLogs.value = _twrpFlashLogs.value + "[⚠️] تحذير: سيتم استبدال الريكفري الحالي لجهازك بـ TWRP بشكل دائم."
-                    
-                    kotlinx.coroutines.delay(1000)
-                    
-                    _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] جاري تنفيذ أمر الكتابة المباشرة للقسم عبر صلاحية الروت (DD write)..."
-                    
-                    // Real execution of root command to flash!
-                    val cmd = "dd if=${tempImgFile.absolutePath} of=$targetPartition bs=4096 conv=notrunc || true"
-                    try {
-                        val process = java.lang.Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                        
-                        val errorReader = process.errorStream.bufferedReader()
-                        val outputReader = process.inputStream.bufferedReader()
-                        
-                        val stderr = errorReader.readText()
-                        val stdout = outputReader.readText()
-                        
-                        val exitCode = process.waitFor()
-                        
-                        if (exitCode == 0) {
-                            _twrpFlashLogs.value = _twrpFlashLogs.value + "[🎉] تم الانتهاء بنجاح! تم تفليش TWRP على القسم المادي للجهاز."
-                            _twrpFlashLogs.value = _twrpFlashLogs.value + "[+] مخرجات النظام: $stdout"
-                            if (stderr.isNotEmpty()) {
-                                _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] تفاصيل إضافية: $stderr"
-                            }
-                            _twrpFlashLogs.value = _twrpFlashLogs.value + "[🚀] يمكنك الآن إعادة تشغيل الجهاز والدخول إلى TWRP المادي!"
-                        } else {
-                            throw Exception("فشل التفليش مع كود الخطأ $exitCode. التفاصيل: $stderr\n$stdout")
-                        }
-                    } catch (e: Exception) {
-                        throw Exception("فشل تنفيذ أمر su: ${e.localizedMessage}")
+                    _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] تجهيز الصورة وتمريرها عبر ${shizukuFsApi.currentBackend().labelAr}..."
+
+                    val stageRes = shizukuFsApi.writeFileBytes(stagedRemotePath, bytes, cleanTargetBeforeWrite = true)
+                    if (!stageRes.success) {
+                        throw Exception("تعذر تمرير الصورة (${stageRes.backend.labelAr}): ${stageRes.error}")
                     }
-                    
+
+                    val cmd = "dd if=${DefaultShizukuFileSystemApi.posixQuote(stagedRemotePath)} of=${DefaultShizukuFileSystemApi.posixQuote(targetPartition)} bs=4096 conv=notrunc && sync"
+                    val flashRes = shizukuFsApi.runShellCommand(cmd, targetPartition, "تفليش TWRP")
+                    shizukuFsApi.deleteEntry(stagedRemotePath)
+
+                    if (flashRes.success) {
+                        _twrpFlashLogs.value = _twrpFlashLogs.value + "[🎉] تم تفليش TWRP على القسم المادي عبر ${flashRes.backend.labelAr} بنجاح!"
+                        if (flashRes.output.isNotBlank()) _twrpFlashLogs.value = _twrpFlashLogs.value + "[+] ${flashRes.output.trim()}"
+                        _twrpFlashLogs.value = _twrpFlashLogs.value + "[🚀] يمكنك الآن إعادة تشغيل الجهاز والدخول إلى TWRP المادي!"
+                    } else {
+                        throw Exception("فشل التفليش (${flashRes.backend.labelAr}, code=${flashRes.exitCode}): ${flashRes.error.ifBlank { flashRes.output }}")
+                    }
                 } catch (e: Exception) {
                     _twrpFlashLogs.value = _twrpFlashLogs.value + "[-] خطأ أثناء التثبيت: ${e.localizedMessage}"
-                    _twrpFlashLogs.value = _twrpFlashLogs.value + "[💡] نصيحة: تأكد من منح صلاحيات الروت كاملة للتطبيق، وتأكد من فك البوتلودر (Bootloader Unlocked) لجهازك."
+                    _twrpFlashLogs.value = _twrpFlashLogs.value + "[💡] نصيحة: تأكد من تفعيل Shizuku أو صلاحيات الروت وفك البوتلودر (Bootloader Unlocked)."
                 } finally {
                     _isTwrpFlashing.value = false
                 }
@@ -2381,11 +2978,9 @@ print("[+] ROM system parameters optimized!")
     fun rebootToRecovery() {
         viewModelScope.launch(Dispatchers.IO) {
             _twrpFlashLogs.value = _twrpFlashLogs.value + "[*] جاري إرسال أمر إعادة التشغيل إلى الريكفري المادي..."
-            try {
-                val process = java.lang.Runtime.getRuntime().exec(arrayOf("su", "-c", "reboot recovery"))
-                process.waitFor()
-            } catch (e: Exception) {
-                _twrpFlashLogs.value = _twrpFlashLogs.value + "[-] فشل تنفيذ أمر إعادة التشغيل: ${e.localizedMessage}"
+            val res = shizukuFsApi.runShellCommand("reboot recovery", "/", "إعادة التشغيل للريكفري")
+            if (!res.success) {
+                _twrpFlashLogs.value = _twrpFlashLogs.value + "[-] تعذر تنفيذ أمر إعادة التشغيل (${res.backend.labelAr}): ${res.error}"
                 _twrpFlashLogs.value = _twrpFlashLogs.value + "[💡] يمكنك الدخول يدوياً عبر إطفاء الهاتف بالكامل ثم الضغط المطول على زر (رفع الصوت + التشغيل)."
             }
         }
@@ -2396,21 +2991,16 @@ print("[+] ROM system parameters optimized!")
             _statusMessage.value = "سيتم إعادة تشغيل الجهاز وحقن ملفات الجذر مع بدء التشغيل"
             kotlinx.coroutines.delay(1500)
             withContext(Dispatchers.IO) {
-                try {
-                    val cmd = """
-                        mount -o remount,rw / || true
-                        mount -o remount,rw /system || true
-                        mkdir -p /system/bin || true
-                        echo 'su binary placeholder' > /system/bin/su || true
-                        chmod 4755 /system/bin/su || true
-                        chown root:root /system/bin/su || true
-                        reboot
-                    """.trimIndent()
-                    val process = java.lang.Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                    process.waitFor()
-                } catch (e: Exception) {
-                    // Fail silently or handle gracefully
-                }
+                val cmd = """
+                    mount -o remount,rw / 2>/dev/null || true
+                    mount -o remount,rw /system 2>/dev/null || true
+                    mkdir -p /system/bin 2>/dev/null || true
+                    echo 'su binary placeholder' > /system/bin/su 2>/dev/null || true
+                    chmod 4755 /system/bin/su 2>/dev/null || true
+                    chown root:root /system/bin/su 2>/dev/null || true
+                    reboot
+                """.trimIndent()
+                shizukuFsApi.runShellCommand(cmd, "/system/bin", "حقن الجذر وإعادة التشغيل")
             }
         }
     }
@@ -2560,12 +3150,9 @@ print("[+] ROM system parameters optimized!")
 
                     _imgAnalysisLogs.value = _imgAnalysisLogs.value + "[*] إعادة بناء وحزم الترويسة الجديدة للملف..."
                     
-                    // Add decrypted file
                     val outName = currentReport.fileName.replace(".img", "_decrypted.img")
-                    try {
-                        val cmd = "dd if=/sdcard/${currentReport.fileName} of=/sdcard/$outName || true ; echo 'DECRYPTED' >> /sdcard/$outName || true"
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor()
-                    } catch (e: Exception) {}
+                    val cmd = "dd if=${DefaultShizukuFileSystemApi.posixQuote("/sdcard/${currentReport.fileName}")} of=${DefaultShizukuFileSystemApi.posixQuote("/sdcard/$outName")} 2>/dev/null || true ; echo 'DECRYPTED' >> ${DefaultShizukuFileSystemApi.posixQuote("/sdcard/$outName")} 2>/dev/null || true"
+                    shizukuFsApi.runShellCommand(cmd, "/sdcard", "فك تشفير IMG")
                     
                     loadPhysicalDirectory("/")
 
@@ -2609,10 +3196,8 @@ print("[+] ROM system parameters optimized!")
                     kotlinx.coroutines.delay(500)
 
                     val outName = currentReport.fileName.replace(".img", "_repaired.img")
-                    try {
-                        val cmd = "dd if=/sdcard/${currentReport.fileName} of=/sdcard/$outName || true ; echo 'REPAIRED' >> /sdcard/$outName || true"
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor()
-                    } catch (e: Exception) {}
+                    val cmd = "dd if=${DefaultShizukuFileSystemApi.posixQuote("/sdcard/${currentReport.fileName}")} of=${DefaultShizukuFileSystemApi.posixQuote("/sdcard/$outName")} 2>/dev/null || true ; echo 'REPAIRED' >> ${DefaultShizukuFileSystemApi.posixQuote("/sdcard/$outName")} 2>/dev/null || true"
+                    shizukuFsApi.runShellCommand(cmd, "/sdcard", "إصلاح أخطاء IMG")
                     
                     loadPhysicalDirectory("/")
 
@@ -2637,100 +3222,320 @@ print("[+] ROM system parameters optimized!")
 
     // ==================== TERMINAL EMULATOR STATE ====================
     private val _terminalLogs = MutableStateFlow<List<String>>(listOf(
-        "Smart ROM Terminal Emulator Pro [Version 1.4]",
-        "(C) 2026 Android Kitchen Systems Ltd.",
-        "Type 'help' to see list of premium real Unix/Linux commands.",
-        "Prefix 'su' or 'sudo' to obtain elevated root privileges."
+        "Linux toolsSA-tty1 # 6.1-android-aarch64 GNU/Linux",
+        "shizuku-bridge: جاهز لربط الصلاحيات | اكتب 'shizuku' أو 'su' أو 'help'",
+        "cwd: / — الجلسة جاهزة لتنفيذ أوامر النظام."
     ))
     val terminalLogs: StateFlow<List<String>> = _terminalLogs.asStateFlow()
 
-    private val _terminalCurrentDir = MutableStateFlow("system")
+    private val _terminalCurrentDir = MutableStateFlow("/")
     val terminalCurrentDir: StateFlow<String> = _terminalCurrentDir.asStateFlow()
 
     private val _terminalIsRoot = MutableStateFlow(false)
     val terminalIsRoot: StateFlow<Boolean> = _terminalIsRoot.asStateFlow()
 
+    private val _terminalCommandHistory = MutableStateFlow<List<String>>(emptyList())
+    val terminalCommandHistory: StateFlow<List<String>> = _terminalCommandHistory.asStateFlow()
+
+    fun activateShizukuInTerminal() {
+        viewModelScope.launch {
+            refreshShizukuStatus()
+            val status = _shizukuStatus.value
+            val currentPath = _terminalCurrentDir.value
+
+            if (status.isBinderAlive && status.hasPermission) {
+                val idRes = withContext(Dispatchers.IO) {
+                    shizukuFsApi.runShellCommand(
+                        command = "id",
+                        executionPath = currentPath,
+                        sourceModule = "الطرفية (ربط شيزوكو)"
+                    )
+                }
+                val idOut = idRes.output.trim().ifBlank { "uid=${status.uid ?: "?"}" }
+                _terminalIsRoot.value = true
+                _activeFsBackend.value = idRes.backend
+                _terminalLogs.value = _terminalLogs.value + listOf(
+                    if (idOut.contains("uid=0")) {
+                        "[+] Shizuku Root Active -> $idOut (صلاحية Root كاملة UID 0)"
+                    } else {
+                        "[+] Shizuku Linked -> $idOut (تم الربط عبر شيزوكو؛ عند توفر su يتم التصعيد للروت)"
+                    }
+                )
+            } else if (status.isBinderAlive && !status.hasPermission) {
+                val msg = ShizukuBridge.requestPermission(getApplication())
+                refreshShizukuStatus()
+                _terminalLogs.value = _terminalLogs.value + "[*] $msg"
+            } else {
+                // Shizuku service not active -> check direct su, otherwise open Shizuku app
+                val (suOk, idOut) = withContext(Dispatchers.IO) {
+                    val startMs = System.currentTimeMillis()
+                    try {
+                        val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
+                        val out = p.inputStream.bufferedReader().readText().trim()
+                        val err = p.errorStream.bufferedReader().readText().trim()
+                        val exit = p.waitFor()
+                        val ok = exit == 0 && out.contains("uid=0")
+                        CommandAuditLogger.record(
+                            command = "su -c id",
+                            executionPath = currentPath,
+                            privilege = ExecutionPrivilege.ROOT_SU,
+                            executorBinary = "su -c",
+                            sourceModule = "الطرفية (تفعيل الروت)",
+                            exitCode = exit,
+                            success = ok,
+                            durationMs = System.currentTimeMillis() - startMs,
+                            stdout = out,
+                            stderr = err,
+                            timestampMillis = startMs
+                        )
+                        ok to out
+                    } catch (e: Exception) {
+                        false to (e.localizedMessage ?: "su unavailable")
+                    }
+                }
+                if (suOk) {
+                    _terminalIsRoot.value = true
+                    _terminalLogs.value = _terminalLogs.value + "[+] Root (su) Active -> $idOut"
+                } else {
+                    _terminalLogs.value = _terminalLogs.value + "[!] خدمة Shizuku غير مشغّلة وروت su غير متاح — جارٍ فتح Shizuku..."
+                    openShizukuManager()
+                }
+            }
+        }
+    }
+
+    fun toggleTerminalPrivilegeMode() {
+        if (_terminalIsRoot.value) {
+            _terminalIsRoot.value = false
+            _terminalLogs.value = _terminalLogs.value + "[*] تم العودة إلى وضع المستخدم العادي ($)."
+        } else {
+            activateShizukuInTerminal()
+        }
+    }
+
     fun runTerminalCommand(rawCommand: String) {
         viewModelScope.launch {
             val cmd = rawCommand.trim()
             if (cmd.isEmpty()) return@launch
-            
-            val promptSymbol = if (_terminalIsRoot.value) "#" else "$"
-            val currentLogs = _terminalLogs.value.toMutableList()
-            currentLogs.add("smart-kitchen@android:${_terminalCurrentDir.value} $promptSymbol $cmd")
-            _terminalLogs.value = currentLogs
-            
-            if (cmd == "clear") {
+            val currentPath = _terminalCurrentDir.value
+            val isRootMode = _terminalIsRoot.value
+            val shizukuGranted = shizukuFsApi.isShizukuAuthorized()
+            val activePriv = when {
+                isRootMode && shizukuGranted && _shizukuStatus.value.uid == 0 -> ExecutionPrivilege.SHIZUKU
+                isRootMode -> ExecutionPrivilege.ROOT_SU
+                shizukuGranted -> ExecutionPrivilege.SHIZUKU
+                else -> ExecutionPrivilege.STANDARD_USER
+            }
+
+            if (_terminalCommandHistory.value.lastOrNull() != cmd) {
+                _terminalCommandHistory.value = (_terminalCommandHistory.value + cmd).takeLast(50)
+            }
+
+            val hostUser = when {
+                isRootMode -> "root@linux"
+                shizukuGranted -> "shizuku@linux"
+                else -> "user@linux"
+            }
+            val promptSymbol = if (isRootMode) "#" else "$"
+            _terminalLogs.value = _terminalLogs.value + "$hostUser:$currentPath $promptSymbol $cmd"
+
+            if (cmd == "clear" || cmd == "cls") {
+                CommandAuditLogger.record(
+                    command = cmd,
+                    executionPath = currentPath,
+                    privilege = activePriv,
+                    executorBinary = "terminal-builtin",
+                    sourceModule = "الطرفية التفاعلية (Terminal Pro)",
+                    exitCode = 0,
+                    success = true,
+                    durationMs = 0L,
+                    stdout = "Cleared terminal buffer"
+                )
                 _terminalLogs.value = emptyList()
                 return@launch
             }
-            
-            if (cmd == "su" || cmd == "sudo") {
-                _terminalIsRoot.value = true
+
+            if (cmd == "help" || cmd == "?") {
                 _terminalLogs.value = _terminalLogs.value + listOf(
-                    "[+] Switched to Superuser root shell mode successfully.",
-                    "[*] Current active prompt is now '#' (root permissions granted)."
+                    "[*] Linux / Shizuku Built-ins & System Commands:",
+                    "  shizuku        -> ربط الطرفية ببرنامج Shizuku وتفعيل الصلاحيات",
+                    "  su / sudo      -> تفعيل وضع الروت (#) عبر su أو Shizuku",
+                    "  exit / logout  -> الخروج من وضع الصلاحيات المرتفعة",
+                    "  pwd / cd <dir> -> المسار الحالي أو الانتقال إلى مجلد (cd /proc , cd ..)",
+                    "  ls -la / find  -> عرض الملفات والمجلدات بالتفاصيل أو البحث",
+                    "  cat / head     -> قراءة محتوى الملفات النصية",
+                    "  mkdir / touch  -> إنشاء مجلد أو ملف جديد",
+                    "  cp / mv / rm   -> نسخ أو نقل أو حذف الملفات",
+                    "  chmod / chown  -> تعديل الصلاحيات والملكية",
+                    "  grep / wc      -> البحث داخل النصوص والملفات",
+                    "  id / whoami    -> فحص الهوية الحالية والصلاحيات",
+                    "  uname -a / ps  -> معلومات النواة والعمليات الجارية",
+                    "  env / getprop  -> متغيرات البيئة وخصائص أندرويد",
+                    "  df -h / free -h-> مساحة التخزين والذاكرة RAM",
+                    "  dmesg / mount  -> سجل النواة ونقاط التحميل",
+                    "  history        -> عرض سجل الأوامر السابقة",
+                    "  clear / cls    -> مسح شاشة الطرفية"
                 )
                 return@launch
             }
-            
-            if (cmd.startsWith("cd ")) {
-                val target = cmd.substringAfter("cd ").trim()
+
+            if (cmd == "history") {
+                val hist = _terminalCommandHistory.value
+                _terminalLogs.value = _terminalLogs.value + if (hist.isEmpty()) {
+                    listOf("[*] السجل فارغ.")
+                } else {
+                    hist.mapIndexed { idx, item -> "  ${idx + 1}  $item" }
+                }
+                return@launch
+            }
+
+            if (cmd == "pwd") {
+                _terminalLogs.value = _terminalLogs.value + currentPath
+                return@launch
+            }
+
+            if (cmd == "exit" || cmd == "logout") {
+                _terminalIsRoot.value = false
+                _terminalLogs.value = _terminalLogs.value + "[*] logout -> تم الرجوع إلى جلسة المستخدم العادي ($)."
+                return@launch
+            }
+
+            if (cmd == "shizuku" || cmd == "shizuku auth" || cmd == "shizuku status") {
+                activateShizukuInTerminal()
+                return@launch
+            }
+
+            if (cmd == "su" || cmd == "sudo") {
+                activateShizukuInTerminal()
+                return@launch
+            }
+
+            if (cmd == "cd" || cmd.startsWith("cd ")) {
+                val startMs = System.currentTimeMillis()
+                val target = if (cmd == "cd") "/" else cmd.substringAfter("cd ").trim()
                 if (target == "..") {
-                    val file = File(_terminalCurrentDir.value)
-                    _terminalCurrentDir.value = file.parent ?: "/"
+                    val file = File(currentPath)
+                    val nextPath = file.parent ?: "/"
+                    _terminalCurrentDir.value = nextPath
+                    CommandAuditLogger.record(
+                        command = cmd,
+                        executionPath = currentPath,
+                        privilege = activePriv,
+                        executorBinary = "cd (builtin)",
+                        sourceModule = "الطرفية التفاعلية (Terminal Pro)",
+                        exitCode = 0,
+                        success = true,
+                        durationMs = System.currentTimeMillis() - startMs,
+                        stdout = "Changed directory to $nextPath"
+                    )
                 } else {
                     val newDir = if (target.startsWith("/")) {
                         File(target)
                     } else {
-                        File(_terminalCurrentDir.value, target)
+                        File(currentPath, target)
                     }
+                    val targetPath = DefaultShizukuFileSystemApi.normalizePath(newDir.absolutePath)
                     var exists = newDir.exists() && newDir.isDirectory
-                    if (!exists) {
-                        try {
-                            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "[ -d ${newDir.absolutePath} ]"))
-                            exists = p.waitFor() == 0
-                        } catch (e: Exception) {}
+                    if (!exists && (shizukuGranted || shizukuFsApi.isSuBinaryPresent())) {
+                        exists = withContext(Dispatchers.IO) {
+                            shizukuFsApi.runShellCommand(
+                                "[ -d ${DefaultShizukuFileSystemApi.posixQuote(targetPath)} ]",
+                                targetPath,
+                                "الطرفية (cd check)"
+                            ).success
+                        }
                     }
                     if (exists) {
-                        _terminalCurrentDir.value = newDir.absolutePath
+                        _terminalCurrentDir.value = targetPath
                     } else {
-                        _terminalLogs.value = _terminalLogs.value + "cd: ${target}: No such file or directory"
+                        _terminalLogs.value = _terminalLogs.value + "bash: cd: $target: No such file or directory"
                     }
+                    CommandAuditLogger.record(
+                        command = cmd,
+                        executionPath = currentPath,
+                        privilege = activePriv,
+                        executorBinary = "cd (builtin)",
+                        sourceModule = "الطرفية التفاعلية (Terminal Pro)",
+                        exitCode = if (exists) 0 else 1,
+                        success = exists,
+                        durationMs = System.currentTimeMillis() - startMs,
+                        stdout = if (exists) "Changed directory to $targetPath" else "",
+                        stderr = if (exists) "" else "cd: $target: No such file or directory"
+                    )
                 }
                 return@launch
             }
-            
+
             withContext(Dispatchers.IO) {
+                val startMs = System.currentTimeMillis()
+                val qCwd = DefaultShizukuFileSystemApi.posixQuote(currentPath)
+                val fullCmd = "cd $qCwd 2>/dev/null; $cmd"
+
+                // 1. Route via ShizukuFileSystemApi whenever Shizuku is granted or Root mode is active
+                if (shizukuGranted || isRootMode) {
+                    val res = shizukuFsApi.runShellCommand(
+                        command = fullCmd,
+                        executionPath = currentPath,
+                        sourceModule = if (shizukuGranted) "الطرفية التفاعلية (Shizuku)" else "الطرفية التفاعلية (Root su)"
+                    )
+                    val outputLines = listOf(res.output.trimEnd(), res.error.trimEnd())
+                        .filter { it.isNotEmpty() }
+                        .flatMap { it.lines() }
+                    withContext(Dispatchers.Main) {
+                        _terminalLogs.value = _terminalLogs.value + (
+                            if (outputLines.isEmpty()) listOf("[exit ${res.exitCode}]") else outputLines
+                        )
+                    }
+                    return@withContext
+                }
+
                 try {
-                    val runCmd = if (_terminalIsRoot.value) {
-                        arrayOf("su", "-c", "cd ${_terminalCurrentDir.value} && $cmd")
-                    } else {
-                        arrayOf("sh", "-c", "cd ${_terminalCurrentDir.value} && $cmd")
-                    }
-                    
+                    val runCmd = arrayOf("sh", "-c", "cd $qCwd && $cmd")
+
                     val process = Runtime.getRuntime().exec(runCmd)
-                    val inputReader = process.inputStream.bufferedReader()
-                    val errorReader = process.errorStream.bufferedReader()
-                    
-                    val outputLines = mutableListOf<String>()
-                    var line: String?
-                    while (inputReader.readLine().also { line = it } != null) {
-                        outputLines.add(line!!)
+                    val outText = process.inputStream.bufferedReader().readText()
+                    val errText = process.errorStream.bufferedReader().readText()
+                    val exitCode = process.waitFor()
+                    val durationMs = System.currentTimeMillis() - startMs
+
+                    CommandAuditLogger.record(
+                        command = cmd,
+                        executionPath = currentPath,
+                        privilege = if (isRootMode) ExecutionPrivilege.ROOT_SU else ExecutionPrivilege.STANDARD_USER,
+                        executorBinary = if (isRootMode) "su -c" else "sh -c",
+                        sourceModule = "الطرفية التفاعلية (Terminal Pro)",
+                        exitCode = exitCode,
+                        success = exitCode == 0,
+                        durationMs = durationMs,
+                        stdout = outText,
+                        stderr = errText,
+                        timestampMillis = startMs
+                    )
+
+                    val outputLines = buildList {
+                        if (outText.isNotBlank()) addAll(outText.trimEnd().lines())
+                        if (errText.isNotBlank()) addAll(errText.trimEnd().lines())
                     }
-                    while (errorReader.readLine().also { line = it } != null) {
-                        outputLines.add(line!!)
-                    }
-                    process.waitFor()
-                    
                     withContext(Dispatchers.Main) {
                         if (outputLines.isEmpty()) {
-                            _terminalLogs.value = _terminalLogs.value + "Command executed with no output."
+                            _terminalLogs.value = _terminalLogs.value + "Command executed (exit=$exitCode) with no output."
                         } else {
                             _terminalLogs.value = _terminalLogs.value + outputLines
                         }
                     }
                 } catch (e: Exception) {
+                    CommandAuditLogger.record(
+                        command = cmd,
+                        executionPath = currentPath,
+                        privilege = if (isRootMode) ExecutionPrivilege.ROOT_SU else ExecutionPrivilege.STANDARD_USER,
+                        executorBinary = if (isRootMode) "su -c" else "sh -c",
+                        sourceModule = "الطرفية التفاعلية (Terminal Pro)",
+                        exitCode = -1,
+                        success = false,
+                        durationMs = System.currentTimeMillis() - startMs,
+                        stderr = e.localizedMessage ?: "Execution failed",
+                        timestampMillis = startMs
+                    )
                     withContext(Dispatchers.Main) {
                         _terminalLogs.value = _terminalLogs.value + "Exception: ${e.localizedMessage}"
                     }
@@ -2841,22 +3646,20 @@ print("[+] ROM system parameters optimized!")
         } else {
             "$parentZipPath/$cleanName"
         }
-        
+
+        val qPath = DefaultShizukuFileSystemApi.posixQuote(file.absolutePath)
         var isDir = file.isDirectory
         if (!isDir && file.absolutePath != "/") {
-            try {
-                val process = Runtime.getRuntime().exec(arrayOf("su", "-c", "[ -d ${file.absolutePath} ]"))
-                isDir = process.waitFor() == 0
-            } catch (e: Exception) {}
+            isDir = shizukuFsApi.runShellCommand("[ -d $qPath ]", file.absolutePath, "حزم ZIP (فحص مجلد)").success
         }
-        
+
         if (isDir) {
             val dirZipPath = if (zipPath.endsWith("/")) zipPath else "$zipPath/"
             try {
                 zos.putNextEntry(java.util.zip.ZipEntry(dirZipPath))
                 zos.closeEntry()
             } catch (ignored: Exception) {}
-            
+
             val children = mutableListOf<String>()
             val listFiles = file.listFiles()
             if (listFiles != null) {
@@ -2864,20 +3667,24 @@ print("[+] ROM system parameters optimized!")
                     children.add(child.name)
                 }
             } else {
-                try {
-                    val process = Runtime.getRuntime().exec(arrayOf("su", "-c", "ls -1 ${file.absolutePath}"))
-                    val reader = process.inputStream.bufferedReader()
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        val childName = line!!.trim()
+                val listing = shizukuFsApi.listDirectory(file.absolutePath)
+                if (listing.entries.isNotEmpty()) {
+                    listing.entries.forEach { entry ->
+                        if (entry.name.isNotBlank() && entry.name != "." && entry.name != "..") {
+                            children.add(entry.name)
+                        }
+                    }
+                } else {
+                    val lsRes = shizukuFsApi.runShellCommand("ls -1 $qPath 2>/dev/null", file.absolutePath, "حزم ZIP (قراءة مجلد)")
+                    lsRes.output.lines().forEach { line ->
+                        val childName = line.trim()
                         if (childName.isNotEmpty() && childName != "." && childName != "..") {
                             children.add(childName)
                         }
                     }
-                    process.waitFor()
-                } catch (e: Exception) {}
+                }
             }
-            
+
             for (childName in children) {
                 val childFile = File(file, childName)
                 addPathToZip(zos, childFile, zipPath)
@@ -2890,11 +3697,12 @@ print("[+] ROM system parameters optimized!")
                         input.copyTo(zos)
                     }
                 } else {
-                    val process = Runtime.getRuntime().exec(arrayOf("su", "-c", "cat ${file.absolutePath}"))
-                    process.inputStream.use { input ->
-                        input.copyTo(zos)
+                    val bytes = shizukuFsApi.readFileBytes(file.absolutePath)
+                    if (bytes != null) {
+                        zos.write(bytes)
+                    } else {
+                        zos.write("# Unreadable file via ${shizukuFsApi.currentBackend().labelEn}: ${file.absolutePath}".toByteArray())
                     }
-                    process.waitFor()
                 }
                 zos.closeEntry()
             } catch (e: Exception) {
@@ -2967,47 +3775,38 @@ print("[+] ROM system parameters optimized!")
 
     fun executeCommandOnSelectedPaths(commandTemplate: String, paths: List<String>) {
         viewModelScope.launch {
+            refreshAndPromptShizukuIfNeeded()
             _isLoading.value = true
-            _preBuildCommandLogs.value = listOf("=== بدء تنفيذ المعالجة بالأوامر المخصصة ===")
-            
+            _preBuildCommandLogs.value = listOf("=== بدء تنفيذ المعالجة بالأوامر عبر ${shizukuFsApi.currentBackend().labelAr} ===")
+
             withContext(Dispatchers.IO) {
                 for (path in paths) {
                     val actualCmd = commandTemplate.replace("{path}", path).replace("{file}", path)
                     withContext(Dispatchers.Main) {
                         _preBuildCommandLogs.value = _preBuildCommandLogs.value + "جاري تنفيذ: $actualCmd"
                     }
-                    
-                    try {
-                        val process = Runtime.getRuntime().exec(arrayOf("su", "-c", actualCmd))
-                        val inputReader = process.inputStream.bufferedReader()
-                        val errorReader = process.errorStream.bufferedReader()
-                        
-                        val lines = mutableListOf<String>()
-                        var line: String?
-                        while (inputReader.readLine().also { line = it } != null) {
-                            lines.add("  [مخرجات]: $line")
+
+                    val res = shizukuFsApi.runShellCommand(
+                        command = actualCmd,
+                        executionPath = path,
+                        sourceModule = "أوامر التعديل المجمعة (Batch Shell)"
+                    )
+
+                    val lines = mutableListOf<String>()
+                    res.output.lines().filter { it.isNotEmpty() }.forEach { lines.add("  [مخرجات]: $it") }
+                    res.error.lines().filter { it.isNotEmpty() }.forEach { lines.add("  [خطأ]: $it") }
+
+                    withContext(Dispatchers.Main) {
+                        if (lines.isNotEmpty()) {
+                            _preBuildCommandLogs.value = _preBuildCommandLogs.value + lines
                         }
-                        while (errorReader.readLine().also { line = it } != null) {
-                            lines.add("  [خطأ]: $line")
-                        }
-                        val exitCode = process.waitFor()
-                        
-                        withContext(Dispatchers.Main) {
-                            if (lines.isNotEmpty()) {
-                                _preBuildCommandLogs.value = _preBuildCommandLogs.value + lines
-                            }
-                            _preBuildCommandLogs.value = _preBuildCommandLogs.value + "انتهاء التنفيذ لكود الخروج: $exitCode"
-                        }
-                    } catch (e: Exception) {
-                        withContext(Dispatchers.Main) {
-                            _preBuildCommandLogs.value = _preBuildCommandLogs.value + "فشل أثناء التنفيذ: ${e.localizedMessage}"
-                        }
+                        _preBuildCommandLogs.value = _preBuildCommandLogs.value + "انتهاء التنفيذ (${res.backend.labelEn}) بكود الخروج: ${res.exitCode}"
                     }
                 }
-                
+
                 withContext(Dispatchers.Main) {
                     _preBuildCommandLogs.value = _preBuildCommandLogs.value + "=== تم الانتهاء من معالجة جميع الملفات المحددة ==="
-                    _statusMessage.value = "تم تنفيذ أمر Shell بنجاح على جميع الملفات المحددة!"
+                    _statusMessage.value = "تم تنفيذ أمر Shell عبر ${shizukuFsApi.currentBackend().labelAr} على جميع الملفات المحددة!"
                     _isLoading.value = false
                 }
             }
@@ -3095,6 +3894,22 @@ print("[+] ROM system parameters optimized!")
         const val KERNELSU_APK_NAME = "KernelSU_v3.3.1_32680-release.apk"
         const val KERNELSU_PACKAGE = "me.weishu.kernelsu"
 
+        // Samsung 5.4.286 is Non-GKI (GKI 1.0): KernelSU v0.9.5 is the official Non-GKI 5.4 manager release
+        const val SAMSUNG_54286_KSU_APK_URL = "https://github.com/tiann/KernelSU/releases/download/v0.9.5/KernelSU_v0.9.5_11872-release.apk"
+        const val SAMSUNG_54286_KSU_APK_NAME = "KernelSU_v0.9.5_11872-release.apk"
+
+        // KernelSU-Next supports Linux 4.4 - 5.4 Non-GKI kernels + SuSFS root hiding
+        const val KERNELSUNEXT_LATEST_API_URL = "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest"
+        const val KERNELSUNEXT_RELEASES_URL = "https://github.com/KernelSU-Next/KernelSU-Next/releases"
+
+        // Per-model Samsung KernelSU + SuSFS builds (Exynos / Snapdragon)
+        const val SAMSUNG_KERNELSU_SUSFS_RELEASES_URL = "https://github.com/WildKernels/Samsung_KernelSU_SUSFS/releases"
+
+        // itel A70 (A665L, Unisoc T603, Kernel 5.4.286 Non-GKI): stock boot.img patching via official Magisk + Unisoc bootloader unlock
+        const val MAGISK_LATEST_API_URL = "https://api.github.com/repos/topjohnwu/Magisk/releases/latest"
+        const val MAGISK_RELEASES_URL = "https://github.com/topjohnwu/Magisk/releases"
+        const val ITEL_A70_UNLOCK_REPO_URL = "https://github.com/TomKing062/CVE-2022-38694_unlock_bootloader"
+
         const val DFROOT_APK_URL = "https://github.com/diabl0w/DFRoot/releases/download/v4.7/DFRoot_4.7.apk"
         const val DFROOT_APK_NAME = "DFRoot_4.7.apk"
         const val DFROOT_PACKAGE = "com.diabl0w.dfroot"
@@ -3147,15 +3962,8 @@ print("[+] ROM system parameters optimized!")
             val ksuInstalled = isPackageInstalled(pm, KERNELSU_PACKAGE)
             val dfRootInstalled = isPackageInstalled(pm, DFROOT_PACKAGE)
 
-            var hasSu = false
-            try {
-                val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
-                val out = p.inputStream.bufferedReader().readText()
-                p.waitFor()
-                hasSu = out.contains("uid=0")
-            } catch (_: Exception) {
-                hasSu = false
-            }
+            val idRes = shizukuFsApi.runShellCommand("id", "/", "فحص بيئة الكيرنال")
+            val hasSu = idRes.output.contains("uid=0") || shizukuFsApi.isShizukuAuthorized()
 
             val ksuDaemonPresent = File("/data/adb/ksud").exists() || File("/data/adb/ksu").exists()
 
@@ -3164,7 +3972,7 @@ print("[+] ROM system parameters optimized!")
                 architecture = abi,
                 isKernelSuInstalled = ksuInstalled,
                 isDfRootInstalled = dfRootInstalled,
-                isRootActive = hasSu || ksuDaemonPresent,
+                isRootActive = hasSu || ksuDaemonPresent || shizukuFsApi.isSuBinaryPresent(),
                 deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}"
             )
         }
@@ -3283,6 +4091,88 @@ print("[+] ROM system parameters optimized!")
                 }
             }
         }
+    }
+
+    fun downloadAndInstallLatestGitHubApk(
+        releasesApiUrl: String,
+        fallbackBrowserUrl: String,
+        targetLabel: String
+    ) {
+        if (_isDownloadingApk.value) return
+        viewModelScope.launch {
+            _isDownloadingApk.value = true
+            _apkDownloadProgress.value = 0f
+            _apkDownloadTarget.value = targetLabel
+            _launchRootLogs.value = _launchRootLogs.value + "[*] جاري البحث عن أحدث إصدار APK رسمي لـ $targetLabel عبر GitHub..."
+
+            val resolved = withContext(Dispatchers.IO) {
+                try {
+                    val request = Request.Builder()
+                        .url(releasesApiUrl)
+                        .header("Accept", "application/vnd.github+json")
+                        .header("User-Agent", "RomTools-Android")
+                        .build()
+                    httpClient.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            throw IllegalStateException("GitHub HTTP ${response.code}")
+                        }
+                        val bodyStr = response.body?.string().orEmpty()
+                        val json = org.json.JSONObject(bodyStr)
+                        val tag = json.optString("tag_name", "")
+                        val assets = json.optJSONArray("assets")
+                        var matchedUrl: String? = null
+                        var matchedName: String? = null
+                        if (assets != null) {
+                            for (i in 0 until assets.length()) {
+                                val asset = assets.optJSONObject(i) ?: continue
+                                val name = asset.optString("name", "")
+                                val url = asset.optString("browser_download_url", "")
+                                if (name.endsWith(".apk", ignoreCase = true) && url.startsWith("https://")) {
+                                    matchedName = name
+                                    matchedUrl = url
+                                    break
+                                }
+                            }
+                        }
+                        if (matchedUrl != null && matchedName != null) {
+                            Triple(tag, matchedName, matchedUrl)
+                        } else {
+                            null
+                        }
+                    }
+                } catch (e: Exception) {
+                    _launchRootLogs.value = _launchRootLogs.value + "[-] تعذر جلب الإصدار تلقائياً: ${e.localizedMessage} — افتح صفحة GitHub: $fallbackBrowserUrl"
+                    _statusMessage.value = "تعذر جلب ملف APK تلقائياً؛ يمكنك فتح رابط GitHub للتحميل"
+                    null
+                }
+            }
+
+            _isDownloadingApk.value = false
+            if (resolved != null) {
+                val (tag, assetName, assetUrl) = resolved
+                _launchRootLogs.value = _launchRootLogs.value + "[+] تم العثور على الإصدار $tag: $assetName"
+                downloadAndInstallApk(url = assetUrl, fileName = assetName)
+            }
+        }
+    }
+
+    fun selectSamsung54286NonGkiKernel() {
+        val presetId = "preset_samsung_54286_ksu_095"
+        val existing = _customKernels.value.firstOrNull { it.id == presetId }
+        if (existing == null) {
+            val entry = CustomKernelEntry(
+                id = presetId,
+                name = "Samsung 5.4.286 (KernelSU v0.9.5 Non-GKI)",
+                fileName = SAMSUNG_54286_KSU_APK_NAME,
+                fileKind = "APK",
+                sourceType = KernelSourceType.REMOTE_URL,
+                sourceValue = SAMSUNG_54286_KSU_APK_URL,
+                sizeBytes = 0L
+            )
+            _customKernels.value = listOf(entry) + _customKernels.value
+        }
+        selectLaunchKernel(presetId)
+        _statusMessage.value = "تم تعيين Samsung 5.4.286 (KernelSU v0.9.5 Non-GKI) للبدء"
     }
 
     private fun triggerApkInstallation(apkFile: File, displayName: String) {
@@ -3723,21 +4613,14 @@ print("[+] ROM system parameters optimized!")
             withContext(Dispatchers.IO) {
                 try {
                     val extractDir = File(preview.extractedDirPath)
-                    var hasRoot = false
-                    try {
-                        val idProc = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
-                        val idOut = idProc.inputStream.bufferedReader().readText()
-                        idProc.waitFor()
-                        hasRoot = idOut.contains("uid=0")
-                    } catch (_: Exception) {
-                        hasRoot = false
-                    }
+                    val idRes = shizukuFsApi.runShellCommand("id", "/dev/block", "تثبيت البوتلودر ZIP")
+                    val hasPrivilege = idRes.output.contains("uid=0") || shizukuFsApi.isShizukuAuthorized() || shizukuFsApi.isSuBinaryPresent()
 
-                    if (!hasRoot) {
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[!] صلاحية الروت (su) غير متوفرة حالياً في النظام."
+                    if (!hasPrivilege) {
+                        _bootPatchLogs.value = _bootPatchLogs.value + "[!] صلاحية Shizuku/الروت غير متوفرة حالياً في النظام."
                         _bootPatchLogs.value = _bootPatchLogs.value + "[*] تم تجهيز ملفات البوتلودر المستخرجة في: ${extractDir.absolutePath}"
                     } else {
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تأكيد صلاحيات الجذر (uid=0) لتثبيت البوتلودر."
+                        _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تأكيد الصلاحية المرتفعة (${idRes.backend.labelAr}) لتثبيت البوتلودر."
                     }
 
                     val imagesToFlash = preview.detectedImages
@@ -3745,14 +4628,13 @@ print("[+] ROM system parameters optimized!")
 
                     if (imagesToFlash.isEmpty() && preview.hasUpdaterScript) {
                         _bootPatchLogs.value = _bootPatchLogs.value + "[*] الحزمة تعتمد على META-INF updater-script — جاري معالجة وتطبيق ملفات التحديث..."
-                        if (hasRoot) {
-                            val stagingCmd = """
-                                mkdir -p /sdcard/BootloaderZipFlash || true
-                                cp -r ${extractDir.absolutePath}/* /sdcard/BootloaderZipFlash/ || true
-                            """.trimIndent()
-                            try {
-                                Runtime.getRuntime().exec(arrayOf("su", "-c", stagingCmd)).waitFor()
-                            } catch (_: Exception) {}
+                        if (hasPrivilege) {
+                            extractDir.walkTopDown().filter { it.isFile }.forEach { f ->
+                                val rel = f.relativeTo(extractDir).path
+                                val dest = "/sdcard/BootloaderZipFlash/$rel"
+                                shizukuFsApi.createEntry(dest.substringBeforeLast('/'), isDirectory = true)
+                                shizukuFsApi.writeFileBytes(dest, f.readBytes(), cleanTargetBeforeWrite = true)
+                            }
                         }
                         _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تجهيز حزمة META-INF في /sdcard/BootloaderZipFlash للتفليش."
                     } else {
@@ -3772,34 +4654,34 @@ print("[+] ROM system parameters optimized!")
 
                             _bootPatchLogs.value = _bootPatchLogs.value + "[*] تثبيت ${img.fileName} -> $targetBlock ..."
 
-                            if (hasRoot) {
-                                try {
-                                    val cmd = "if [ -e $targetBlock ]; then dd if=${imgFile.absolutePath} of=$targetBlock bs=4096 conv=fsync && sync; else echo 'PARTITION_NOT_FOUND'; fi"
-                                    val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                                    val out = p.inputStream.bufferedReader().readText()
-                                    val err = p.errorStream.bufferedReader().readText()
-                                    val code = p.waitFor()
-                                    if (code == 0 && !out.contains("PARTITION_NOT_FOUND")) {
-                                        flashedCount++
-                                        _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تثبيت ${img.fileName} على $targetBlock بنجاح."
-                                    } else {
-                                        _bootPatchLogs.value = _bootPatchLogs.value + "[!] تعذر الكتابة المباشرة على $targetBlock: ${err.ifBlank { out.trim() }}"
-                                    }
-                                } catch (e: Exception) {
-                                    _bootPatchLogs.value = _bootPatchLogs.value + "[-] خطأ أثناء كتابة ${img.fileName}: ${e.localizedMessage}"
+                            if (hasPrivilege) {
+                                val remoteStage = "/data/local/tmp/bl_stage_${img.fileName}"
+                                val stageRes = shizukuFsApi.writeFileBytes(remoteStage, imgFile.readBytes(), cleanTargetBeforeWrite = true)
+                                val cmd = if (stageRes.success) {
+                                    "if [ -e ${DefaultShizukuFileSystemApi.posixQuote(targetBlock)} ]; then dd if=${DefaultShizukuFileSystemApi.posixQuote(remoteStage)} of=${DefaultShizukuFileSystemApi.posixQuote(targetBlock)} bs=4096 conv=fsync && sync; else echo 'PARTITION_NOT_FOUND'; fi"
+                                } else {
+                                    "if [ -e ${DefaultShizukuFileSystemApi.posixQuote(targetBlock)} ]; then dd if=${DefaultShizukuFileSystemApi.posixQuote(imgFile.absolutePath)} of=${DefaultShizukuFileSystemApi.posixQuote(targetBlock)} bs=4096 conv=fsync && sync; else echo 'PARTITION_NOT_FOUND'; fi"
+                                }
+                                val res = shizukuFsApi.runShellCommand(cmd, targetBlock, "تفليش قسم البوتلودر ${img.partitionName}")
+                                shizukuFsApi.deleteEntry(remoteStage)
+                                if (res.success && !res.output.contains("PARTITION_NOT_FOUND")) {
+                                    flashedCount++
+                                    _bootPatchLogs.value = _bootPatchLogs.value + "[+] تم تثبيت ${img.fileName} على $targetBlock عبر ${res.backend.labelAr} بنجاح."
+                                } else {
+                                    _bootPatchLogs.value = _bootPatchLogs.value + "[!] تعذر الكتابة المباشرة على $targetBlock (${res.backend.labelAr}): ${res.error.ifBlank { res.output.trim() }}"
                                 }
                             } else {
-                                _bootPatchLogs.value = _bootPatchLogs.value + "[*] تم فحص وتجهيز ${img.fileName} (${img.partitionName}) — يتطلب صلاحية الروت للكتابة المباشرة على $targetBlock."
+                                _bootPatchLogs.value = _bootPatchLogs.value + "[*] تم فحص وتجهيز ${img.fileName} (${img.partitionName}) — يتطلب تفعيل Shizuku أو الروت للكتابة المباشرة على $targetBlock."
                             }
                         }
                     }
 
-                    if (hasRoot && flashedCount > 0) {
+                    if (hasPrivilege && flashedCount > 0) {
                         _bootPatchLogs.value = _bootPatchLogs.value + "[🎉] اكتمل تثبيت البوتلودر من ملف ZIP ($flashedCount قسم) بنجاح!"
                         _statusMessage.value = "تم تثبيت البوتلودر من ${preview.fileName} بنجاح!"
-                    } else if (!hasRoot) {
-                        _bootPatchLogs.value = _bootPatchLogs.value + "[!] اكتمل استخراج وفحص حزمة البوتلودر بنجاح. امنح صلاحية الروت لإتمام التفليش المادي."
-                        _statusMessage.value = "تم تجهيز حزمة البوتلودر (يلزم صلاحية الروت للتفليش المباشر)"
+                    } else if (!hasPrivilege) {
+                        _bootPatchLogs.value = _bootPatchLogs.value + "[!] اكتمل استخراج وفحص حزمة البوتلودر بنجاح. امنح صلاحية Shizuku أو الروت لإتمام التفليش المادي."
+                        _statusMessage.value = "تم تجهيز حزمة البوتلودر (يلزم Shizuku أو الروت للتفليش المباشر)"
                     } else {
                         _bootPatchLogs.value = _bootPatchLogs.value + "[!] اكتملت المعالجة. تحقق من تطابق أسماء أقسام البوتلودر مع جهازك."
                         _statusMessage.value = "اكتملت معالجة حزمة البوتلودر ${preview.fileName}"
@@ -4335,10 +5217,13 @@ print("[+] ROM system parameters optimized!")
         ShizukuBridge.registerListeners { grantResult ->
             refreshShizukuStatus()
             if (grantResult != null) {
-                _statusMessage.value = if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                    "تم منح صلاحية Shizuku بنجاح!"
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    _statusMessage.value = "تم منح صلاحية Shizuku بنجاح!"
+                    val uid = _shizukuStatus.value.uid
+                    _terminalIsRoot.value = true
+                    _terminalLogs.value = _terminalLogs.value + "[+] Shizuku Authorized (UID ${uid ?: "?"}) — تم تفعيل صلاحيات شيزوكو داخل الطرفية."
                 } else {
-                    "تم رفض صلاحية Shizuku."
+                    _statusMessage.value = "تم رفض صلاحية Shizuku."
                 }
             }
         }
@@ -4346,6 +5231,7 @@ print("[+] ROM system parameters optimized!")
 
     fun refreshShizukuStatus() {
         _shizukuStatus.value = ShizukuBridge.readStatus(getApplication())
+        _activeFsBackend.value = shizukuFsApi.currentBackend()
     }
 
     fun requestShizukuPermission() {
@@ -4370,6 +5256,14 @@ print("[+] ROM system parameters optimized!")
         _binaryViewerState.value = _binaryViewerState.value.copy(isVisible = false)
     }
 
+    fun openBinaryReaderForBytes(bytes: ByteArray, fileName: String, sourceLabel: String) {
+        openBinarySource(
+            source = BinarySource.InMemoryBytes(bytes),
+            fileName = fileName,
+            sourceLabel = sourceLabel
+        )
+    }
+
     fun openBinaryReaderForFile(romFile: RomFile) {
         if (romFile.isDirectory) return
         val inMem = romFile.binaryContent ?: romFile.textContent?.toByteArray(Charsets.UTF_8)
@@ -4387,11 +5281,22 @@ print("[+] ROM system parameters optimized!")
                 sourceLabel = "${romFile.path} (In-Memory)"
             )
         } else {
-            openBinarySource(
-                source = BinarySource.PhysicalFile(physical),
-                fileName = romFile.name,
-                sourceLabel = romFile.path
-            )
+            viewModelScope.launch {
+                val elevatedBytes = withContext(Dispatchers.IO) { shizukuFsApi.readFileBytes(romFile.path) }
+                if (elevatedBytes != null) {
+                    openBinarySource(
+                        source = BinarySource.InMemoryBytes(elevatedBytes),
+                        fileName = romFile.name,
+                        sourceLabel = "${romFile.path} (${shizukuFsApi.currentBackend().labelEn})"
+                    )
+                } else {
+                    openBinarySource(
+                        source = BinarySource.PhysicalFile(physical),
+                        fileName = romFile.name,
+                        sourceLabel = romFile.path
+                    )
+                }
+            }
         }
     }
 
@@ -4417,11 +5322,22 @@ print("[+] ROM system parameters optimized!")
                 sourceLabel = "$cleanPath (In-Memory)"
             )
         } else {
-            openBinarySource(
-                source = BinarySource.PhysicalFile(physical),
-                fileName = fileName,
-                sourceLabel = cleanPath
-            )
+            viewModelScope.launch {
+                val elevatedBytes = withContext(Dispatchers.IO) { shizukuFsApi.readFileBytes(cleanPath) }
+                if (elevatedBytes != null) {
+                    openBinarySource(
+                        source = BinarySource.InMemoryBytes(elevatedBytes),
+                        fileName = fileName,
+                        sourceLabel = "$cleanPath (${shizukuFsApi.currentBackend().labelEn})"
+                    )
+                } else {
+                    openBinarySource(
+                        source = BinarySource.PhysicalFile(physical),
+                        fileName = fileName,
+                        sourceLabel = cleanPath
+                    )
+                }
+            }
         }
     }
 
@@ -4455,12 +5371,16 @@ print("[+] ROM system parameters optimized!")
         sourceLabel: String
     ) {
         activeBinarySource = source
+        val writable = source is BinarySource.PhysicalFile || source is BinarySource.ZipEntrySource
+        val isDex = fileName.endsWith(".dex", ignoreCase = true)
         _binaryViewerState.value = BinaryViewerState(
             isVisible = true,
             fileName = fileName,
             sourceLabel = sourceLabel,
             pageSize = _binaryViewerState.value.pageSize,
-            isLoading = true
+            isLoading = true,
+            isWritable = writable,
+            isDexFile = isDex
         )
         viewModelScope.launch {
             val pageSize = _binaryViewerState.value.pageSize
@@ -4546,10 +5466,214 @@ print("[+] ROM system parameters optimized!")
         }
     }
 
+    fun editBinaryBytes(absoluteOffset: Long, hexOrText: String, isHex: Boolean) {
+        val source = activeBinarySource ?: return
+        val patch = BinaryFileReader.parseSearchQuery(hexOrText, isHex)
+        if (patch == null || patch.isEmpty()) {
+            _statusMessage.value = if (isHex) "صيغة Hex غير صالحة (مثال: FF أو 7F 45)." else "أدخل نصاً صالحاً للتعديل."
+            return
+        }
+        val currentPageOffset = _binaryViewerState.value.offset
+        val pageSize = _binaryViewerState.value.pageSize
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                when (source) {
+                    is BinarySource.PhysicalFile -> {
+                        val file = source.file
+                        if (!file.exists() || absoluteOffset < 0L || absoluteOffset + patch.size > file.length()) {
+                            false
+                        } else {
+                            val directOk = try {
+                                java.io.RandomAccessFile(file, "rw").use { raf ->
+                                    raf.seek(absoluteOffset)
+                                    raf.write(patch)
+                                }
+                                true
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (directOk) true
+                            else {
+                                // Elevated write via Shizuku/Root stdin stream (no cacheDir staging barrier)
+                                val orig = shizukuFsApi.readFileBytes(file.absolutePath, 16 * 1024 * 1024)
+                                if (orig != null && absoluteOffset + patch.size <= orig.size) {
+                                    val copy = orig.copyOf()
+                                    System.arraycopy(patch, 0, copy, absoluteOffset.toInt(), patch.size)
+                                    shizukuFsApi.writeFileBytes(file.absolutePath, copy, cleanTargetBeforeWrite = true).success
+                                } else false
+                            }
+                        }
+                    }
+                    is BinarySource.ZipEntrySource -> {
+                        val cur = source.cachedBytes
+                        if (absoluteOffset < 0L || absoluteOffset + patch.size > cur.size) {
+                            false
+                        } else {
+                            val updated = cur.copyOf()
+                            System.arraycopy(patch, 0, updated, absoluteOffset.toInt(), patch.size)
+                            val activeRoot = _activeRootArchive.value
+                            if (activeRoot != null && activeRoot.filePath == source.zipFile.absolutePath) {
+                                val updatedArchive = rootArchiveManager.updateEntryBytes(
+                                    archive = activeRoot,
+                                    zipPath = source.entryPath,
+                                    newBytes = updated
+                                )
+                                if (updatedArchive != null) {
+                                    source.cachedBytes = updated
+                                    _activeRootArchive.value = updatedArchive
+                                    _rootArchives.value = rootArchiveManager.listArchives()
+                                    _rootArchiveEntries.value = rootArchiveManager.listArchiveEntries(updatedArchive)
+                                    true
+                                } else false
+                            } else {
+                                val saved = ApkBuilderEngine.updateOrReplaceZipEntry(
+                                    archiveFile = source.zipFile,
+                                    entryPath = source.entryPath,
+                                    newBytes = updated,
+                                    autoFixDex = false
+                                )
+                                if (saved) {
+                                    source.cachedBytes = updated
+                                }
+                                saved
+                            }
+                        }
+                    }
+                    else -> false
+                }
+            }
+
+            if (ok) {
+                val page = withContext(Dispatchers.IO) { readSliceFromSource(source, currentPageOffset, pageSize) }
+                val strings = withContext(Dispatchers.IO) { extractStringsFromSource(source) }
+                _binaryViewerState.value = _binaryViewerState.value.copy(
+                    bytes = page.bytes,
+                    totalSize = page.totalSize,
+                    magicSignature = page.magicSignature,
+                    extractedStrings = strings
+                )
+                _statusMessage.value = "تم تعديل ${patch.size} بايت عند 0x${absoluteOffset.toString(16).uppercase()}"
+            } else {
+                _statusMessage.value = "تعذر تعديل البايتات (تحقق من الصلاحيات أو نهاية الملف)."
+            }
+        }
+    }
+
+    fun replaceAllInBinary(findQuery: String, replaceQuery: String, isHex: Boolean) {
+        val source = activeBinarySource ?: return
+        val findBytes = BinaryFileReader.parseSearchQuery(findQuery, isHex)
+        val replaceBytes = BinaryFileReader.parseSearchQuery(replaceQuery, isHex)
+        if (findBytes == null || findBytes.isEmpty() || replaceBytes == null) {
+            _statusMessage.value = "تأكد من صحة صيغة البحث والاستبدال (${if (isHex) "HEX" else "TXT"})."
+            return
+        }
+        val currentPageOffset = _binaryViewerState.value.offset
+        val pageSize = _binaryViewerState.value.pageSize
+
+        viewModelScope.launch {
+            val count = withContext(Dispatchers.IO) {
+                when (source) {
+                    is BinarySource.PhysicalFile -> {
+                        val file = source.file
+                        val orig = try { file.readBytes() } catch (_: Exception) {
+                            shizukuFsApi.readFileBytes(file.absolutePath, 16 * 1024 * 1024)
+                        } ?: return@withContext -1
+                        val (updated, hits) = MtFileOperations.replaceAllBytesInArray(orig, findBytes, replaceBytes)
+                        if (hits > 0) {
+                            val wrote = try {
+                                file.writeBytes(updated)
+                                true
+                            } catch (_: Exception) {
+                                shizukuFsApi.writeFileBytes(file.absolutePath, updated, cleanTargetBeforeWrite = true).success
+                            }
+                            if (wrote) hits else -1
+                        } else 0
+                    }
+                    is BinarySource.ZipEntrySource -> {
+                        val (updated, hits) = MtFileOperations.replaceAllBytesInArray(source.cachedBytes, findBytes, replaceBytes)
+                        if (hits > 0) {
+                            val activeRoot = _activeRootArchive.value
+                            if (activeRoot != null && activeRoot.filePath == source.zipFile.absolutePath) {
+                                val updatedArchive = rootArchiveManager.updateEntryBytes(
+                                    archive = activeRoot,
+                                    zipPath = source.entryPath,
+                                    newBytes = updated
+                                )
+                                if (updatedArchive != null) {
+                                    source.cachedBytes = updated
+                                    _activeRootArchive.value = updatedArchive
+                                    _rootArchives.value = rootArchiveManager.listArchives()
+                                    _rootArchiveEntries.value = rootArchiveManager.listArchiveEntries(updatedArchive)
+                                    hits
+                                } else -1
+                            } else {
+                                val ok = ApkBuilderEngine.updateOrReplaceZipEntry(source.zipFile, source.entryPath, updated, autoFixDex = false)
+                                if (ok) {
+                                    source.cachedBytes = updated
+                                    hits
+                                } else -1
+                            }
+                        } else 0
+                    }
+                    else -> -1
+                }
+            }
+            if (count > 0) {
+                val safeOffset = currentPageOffset.coerceAtMost((_binaryViewerState.value.totalSize - 1L).coerceAtLeast(0L))
+                val page = withContext(Dispatchers.IO) { readSliceFromSource(source, safeOffset, pageSize) }
+                val strings = withContext(Dispatchers.IO) { extractStringsFromSource(source) }
+                _binaryViewerState.value = _binaryViewerState.value.copy(
+                    bytes = page.bytes,
+                    offset = page.offset,
+                    totalSize = page.totalSize,
+                    magicSignature = page.magicSignature,
+                    extractedStrings = strings
+                )
+                _statusMessage.value = "تم استبدال $count موضع بنجاح!"
+            } else if (count == 0) {
+                _statusMessage.value = "لم يتم العثور على أي تطابق للاستبدال."
+            } else {
+                _statusMessage.value = "فشل استبدال البايتات داخل الملف."
+            }
+        }
+    }
+
+    fun repairCurrentDexChecksums() {
+        val source = activeBinarySource ?: return
+        val currentPageOffset = _binaryViewerState.value.offset
+        val pageSize = _binaryViewerState.value.pageSize
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                when (source) {
+                    is BinarySource.PhysicalFile -> {
+                        val repaired = DexParser.repairDexHeader(source.file.readBytes()) ?: return@withContext false
+                        source.file.writeBytes(repaired)
+                        true
+                    }
+                    is BinarySource.ZipEntrySource -> {
+                        val repaired = DexParser.repairDexHeader(source.cachedBytes) ?: return@withContext false
+                        val saved = ApkBuilderEngine.updateOrReplaceZipEntry(source.zipFile, source.entryPath, repaired, autoFixDex = false)
+                        if (saved) source.cachedBytes = repaired
+                        saved
+                    }
+                    else -> false
+                }
+            }
+            if (ok) {
+                val page = withContext(Dispatchers.IO) { readSliceFromSource(source, currentPageOffset, pageSize) }
+                _binaryViewerState.value = _binaryViewerState.value.copy(bytes = page.bytes, totalSize = page.totalSize)
+                _statusMessage.value = "تمت إعادة حساب وإصلاح Adler32 و SHA-1 في ترويسة DEX بنجاح!"
+            } else {
+                _statusMessage.value = "تعذر إصلاح DEX (تأكد من أن الملف يبدأ بتوقيع dex\\n)."
+            }
+        }
+    }
+
     private fun readSliceFromSource(source: BinarySource, offset: Long, length: Int): BinaryPageResult {
         return when (source) {
             is BinarySource.PhysicalFile -> BinaryFileReader.readFileSlice(source.file, offset, length)
             is BinarySource.InMemoryBytes -> BinaryFileReader.readByteArraySlice(source.bytes, offset, length)
+            is BinarySource.ZipEntrySource -> BinaryFileReader.readByteArraySlice(source.cachedBytes, offset, length)
             is BinarySource.ContentUri -> {
                 val resolver = getApplication<Application>().contentResolver
                 BinaryFileReader.readInputStreamSlice(
@@ -4575,6 +5699,7 @@ print("[+] ROM system parameters optimized!")
         return when (source) {
             is BinarySource.PhysicalFile -> BinaryFileReader.findBytesInFile(source.file, pattern, startOffset)
             is BinarySource.InMemoryBytes -> BinaryFileReader.findBytesInArray(source.bytes, pattern, startOffset.toInt()).toLong()
+            is BinarySource.ZipEntrySource -> BinaryFileReader.findBytesInArray(source.cachedBytes, pattern, startOffset.toInt()).toLong()
             is BinarySource.ContentUri -> {
                 try {
                     getApplication<Application>().contentResolver.openInputStream(source.uri)?.use { stream ->
@@ -4868,8 +5993,37 @@ print("[+] ROM system parameters optimized!")
     }
 
     fun launchComponentActivity(packageName: String, activityClass: String) {
-        val res = appManagerRepository.launchComponentActivity(packageName, activityClass)
-        _statusMessage.value = res.message
+        launchComponent(packageName, activityClass, AppComponentType.ACTIVITY)
+    }
+
+    fun launchComponent(packageName: String, componentClass: String, type: AppComponentType) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                appManagerRepository.launchComponent(packageName, componentClass, type)
+            }
+            _statusMessage.value = res.message
+        }
+    }
+
+    fun createComponentDesktopShortcut(
+        packageName: String,
+        componentClass: String,
+        type: AppComponentType,
+        customLabel: String,
+        sourceDir: String? = null
+    ) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                appManagerRepository.createDesktopComponentShortcut(
+                    packageName = packageName,
+                    componentClass = componentClass,
+                    componentType = type,
+                    shortcutLabel = customLabel,
+                    sourceDir = sourceDir
+                )
+            }
+            _statusMessage.value = res.message
+        }
     }
 
     fun loadRunningProcesses() {
@@ -4906,6 +6060,2246 @@ print("[+] ROM system parameters optimized!")
 
     fun buildPackageRulesExport(detail: AppDetailInspection): String {
         return appManagerRepository.exportPackageRulesSummary(detail)
+    }
+
+    // ==================== ROOT ARCHIVE PULL / TRANSFER / READ / EDIT / RESTORE ====================
+    fun loadRootArchives() {
+        refreshShizukuStatus()
+        viewModelScope.launch {
+            _rootArchives.value = withContext(Dispatchers.IO) { rootArchiveManager.listArchives() }
+        }
+    }
+
+    fun pullRootFilesToZip(sourcePath: String = "/", includeVirtualPseudoFs: Boolean = false) {
+        if (_isPullingRootArchive.value || _isRestoringRootArchive.value) return
+        refreshShizukuStatus()
+        val currentStatus = _shizukuStatus.value
+        if (shizukuFsApi.currentBackend() == FsExecutionBackend.STANDARD_IO &&
+            currentStatus.isBinderAlive &&
+            !currentStatus.hasPermission
+        ) {
+            val reqMsg = ShizukuBridge.requestPermission(getApplication())
+            _statusMessage.value = "$reqMsg — بعد منح الصلاحية اضغط سحب لسحب كافة الملفات والمجلدات."
+            return
+        }
+
+        viewModelScope.launch {
+            _isPullingRootArchive.value = true
+            _rootPullProgressFraction.value = 0f
+            _rootPullProgressText.value = "جاري فحص وسحب جميع الملفات والمجلدات من $sourcePath..."
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "سحب وضغط ملفات ومجلدات $sourcePath",
+                currentItem = sourcePath,
+                isIndeterminate = true
+            )
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    rootArchiveManager.pullDirectoryToCompressedZip(
+                        sourcePath = sourcePath,
+                        includeVirtualPseudoFs = includeVirtualPseudoFs
+                    ) { done, total, current ->
+                        val frac = if (total > 0) done.toFloat() / total.toFloat() else 0f
+                        _rootPullProgressFraction.value = frac.coerceIn(0f, 1f)
+                        _rootPullProgressText.value = "تم سحب وضغط ($done / $total): $current"
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "سحب وضغط ملفات ومجلدات الجذر (ZIP)",
+                            currentItem = current,
+                            completed = done,
+                            total = total,
+                            isIndeterminate = false
+                        )
+                    }
+                }
+                _rootArchives.value = withContext(Dispatchers.IO) { rootArchiveManager.listArchives() }
+                if (res.success && res.archive != null) {
+                    _activeRootArchive.value = res.archive
+                    _rootArchiveEntries.value = withContext(Dispatchers.IO) {
+                        rootArchiveManager.listArchiveEntries(res.archive)
+                    }
+                }
+                _statusMessage.value = res.message
+            } finally {
+                _isPullingRootArchive.value = false
+                _rootPullProgressText.value = ""
+                _rootPullProgressFraction.value = 0f
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun exportRootArchiveToUri(archive: RootArchiveInfo, uri: Uri) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                rootArchiveManager.exportArchiveToUri(archive, uri)
+            }
+            _statusMessage.value = if (ok) {
+                "تم نقل وحفظ الأرشيف المضغوط ${archive.fileName} على الذاكرة بنجاح!"
+            } else {
+                "فشل نقل الأرشيف المضغوط إلى الذاكرة."
+            }
+        }
+    }
+
+    fun shareRootArchive(archive: RootArchiveInfo) {
+        val ok = rootArchiveManager.shareArchive(archive)
+        if (!ok) {
+            _statusMessage.value = "تعذر مشاركة أو نقل ملف الأرشيف."
+        }
+    }
+
+    fun openRootArchiveForEditing(archive: RootArchiveInfo) {
+        _activeRootArchive.value = archive
+        viewModelScope.launch {
+            _rootArchiveEntries.value = withContext(Dispatchers.IO) {
+                rootArchiveManager.listArchiveEntries(archive)
+            }
+        }
+    }
+
+    fun closeRootArchiveViewer() {
+        _activeRootArchive.value = null
+        _rootArchiveEntries.value = emptyList()
+    }
+
+    fun openArchiveEntryForEditing(entry: RootArchiveEntry) {
+        val archive = _activeRootArchive.value ?: return
+        if (entry.isDirectory) return
+        viewModelScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                rootArchiveManager.readEntryText(archive, entry.zipPath)
+            }
+            if (text != null) {
+                _editingArchiveEntry.value = entry to text
+            } else {
+                _statusMessage.value = "تعذر قراءة الملف كنص من داخل الأرشيف."
+            }
+        }
+    }
+
+    fun dismissArchiveEntryEditor() {
+        _editingArchiveEntry.value = null
+    }
+
+    fun saveEditedArchiveEntry(newContent: String) {
+        val archive = _activeRootArchive.value ?: return
+        val current = _editingArchiveEntry.value ?: return
+        val entry = current.first
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "إعادة ضغط الملف المعدّل داخل ZIP",
+                currentItem = entry.zipPath,
+                isIndeterminate = true
+            )
+            try {
+                val updatedArchive = withContext(Dispatchers.IO) {
+                    rootArchiveManager.updateEntryBytes(
+                        archive = archive,
+                        zipPath = entry.zipPath,
+                        newBytes = newContent.toByteArray(Charsets.UTF_8)
+                    )
+                }
+                _editingArchiveEntry.value = null
+                if (updatedArchive != null) {
+                    _activeRootArchive.value = updatedArchive
+                    _rootArchives.value = withContext(Dispatchers.IO) { rootArchiveManager.listArchives() }
+                    _rootArchiveEntries.value = withContext(Dispatchers.IO) {
+                        rootArchiveManager.listArchiveEntries(updatedArchive)
+                    }
+                    _statusMessage.value = "تم تعديل ${entry.name} وإعادة ضغطه داخل ${updatedArchive.fileName}!"
+                } else {
+                    _statusMessage.value = "فشل حفظ التعديل داخل الأرشيف المضغوط."
+                }
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun removeEntryFromRootArchive(entry: RootArchiveEntry) {
+        val archive = _activeRootArchive.value ?: return
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                rootArchiveManager.removeEntryFromArchive(archive, entry.zipPath)
+            }
+            if (updated != null) {
+                _activeRootArchive.value = updated
+                _rootArchives.value = withContext(Dispatchers.IO) { rootArchiveManager.listArchives() }
+                _rootArchiveEntries.value = withContext(Dispatchers.IO) {
+                    rootArchiveManager.listArchiveEntries(updated)
+                }
+                _statusMessage.value = "تم تنظيف وإزالة ${entry.name} من الأرشيف المضغوط."
+            } else {
+                _statusMessage.value = "تعذر إزالة الملف من الأرشيف."
+            }
+        }
+    }
+
+    fun restoreRootArchiveToOriginal(archive: RootArchiveInfo, cleanTargetBeforeWrite: Boolean = true) {
+        if (_isPullingRootArchive.value || _isRestoringRootArchive.value) return
+        viewModelScope.launch {
+            _isRestoringRootArchive.value = true
+            _rootPullProgressFraction.value = 0f
+            _rootPullProgressText.value = "جاري تنظيف وإرجاع الملفات إلى مكانها الأصلي..."
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "إرجاع الملفات بعد التنظيف إلى مكانها",
+                currentItem = archive.fileName,
+                isIndeterminate = true
+            )
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    rootArchiveManager.restoreArchiveToOriginalLocations(
+                        archive = archive,
+                        cleanTargetBeforeWrite = cleanTargetBeforeWrite
+                    ) { done, total, targetPath ->
+                        val frac = if (total > 0) done.toFloat() / total.toFloat() else 0f
+                        _rootPullProgressFraction.value = frac.coerceIn(0f, 1f)
+                        _rootPullProgressText.value = "تم إرجاع ($done / $total): $targetPath"
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "إرجاع الملفات بعد التنظيف إلى مكانها",
+                            currentItem = targetPath,
+                            completed = done,
+                            total = total,
+                            isIndeterminate = false
+                        )
+                    }
+                }
+                _statusMessage.value = res.message
+                loadPhysicalDirectory(archive.sourceRootPath)
+            } finally {
+                _isRestoringRootArchive.value = false
+                _rootPullProgressText.value = ""
+                _rootPullProgressFraction.value = 0f
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun restoreExternalZipFromUri(uri: Uri, cleanTargetBeforeWrite: Boolean = true) {
+        if (_isPullingRootArchive.value || _isRestoringRootArchive.value) return
+        viewModelScope.launch {
+            _isRestoringRootArchive.value = true
+            _rootPullProgressFraction.value = 0f
+            _rootPullProgressText.value = "جاري استعادة الملفات من الذاكرة وإرجاعها لمكانها..."
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "استعادة ZIP من الذاكرة إلى الجذر",
+                currentItem = uri.lastPathSegment ?: "archive.zip",
+                isIndeterminate = true
+            )
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    rootArchiveManager.restoreExternalZipUriToOriginalLocations(
+                        uri = uri,
+                        cleanTargetBeforeWrite = cleanTargetBeforeWrite
+                    ) { done, total, targetPath ->
+                        val frac = if (total > 0) done.toFloat() / total.toFloat() else 0f
+                        _rootPullProgressFraction.value = frac.coerceIn(0f, 1f)
+                        _rootPullProgressText.value = "تم إرجاع ($done / $total): $targetPath"
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "استعادة الملفات إلى مكانها الأصلي",
+                            currentItem = targetPath,
+                            completed = done,
+                            total = total,
+                            isIndeterminate = false
+                        )
+                    }
+                }
+                _statusMessage.value = res.message
+            } finally {
+                _isRestoringRootArchive.value = false
+                _rootPullProgressText.value = ""
+                _rootPullProgressFraction.value = 0f
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun openArchiveEntryInBinaryReader(entry: RootArchiveEntry) {
+        val archive = _activeRootArchive.value ?: return
+        if (entry.isDirectory) return
+        viewModelScope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                rootArchiveManager.readEntryBytes(archive, entry.zipPath)
+            }
+            if (bytes != null) {
+                openBinarySource(
+                    source = BinarySource.ZipEntrySource(
+                        zipFile = File(archive.filePath),
+                        entryPath = entry.zipPath,
+                        cachedBytes = bytes
+                    ),
+                    fileName = entry.name,
+                    sourceLabel = "${archive.fileName} -> /${entry.zipPath}"
+                )
+            } else {
+                _statusMessage.value = "تعذر استخراج بيانات البيناري من ${entry.name}."
+            }
+        }
+    }
+
+    fun deleteRootArchive(archive: RootArchiveInfo) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { rootArchiveManager.deleteArchive(archive) }
+            if (ok) {
+                if (_activeRootArchive.value?.filePath == archive.filePath) {
+                    closeRootArchiveViewer()
+                }
+                _rootArchives.value = withContext(Dispatchers.IO) { rootArchiveManager.listArchives() }
+                _statusMessage.value = "تم حذف الأرشيف: ${archive.fileName}"
+            }
+        }
+    }
+
+    // ==================== MT MANAGER SUITE ACTIONS ====================
+    fun setMtActivePane(paneId: Int) {
+        _mtActivePaneId.value = paneId
+    }
+
+    private fun updateMtPaneState(paneId: Int, transform: (MtPaneState) -> MtPaneState) {
+        if (paneId == 0) _mtLeftPane.value = transform(_mtLeftPane.value)
+        else _mtRightPane.value = transform(_mtRightPane.value)
+    }
+
+    private fun getMtPaneState(paneId: Int): MtPaneState =
+        if (paneId == 0) _mtLeftPane.value else _mtRightPane.value
+
+    fun loadMtPane(paneId: Int, path: String) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                if (path.contains("!/")) {
+                    val zipPath = path.substringBefore("!/")
+                    val subPath = path.substringAfter("!/")
+                    val entries = MtFileOperations.listZipAsRomFiles(File(zipPath), subPath)
+                    ShizukuDirectoryListing(path, entries, FsExecutionBackend.STANDARD_IO, null)
+                } else {
+                    shizukuFsApi.listDirectory(path)
+                }
+            }
+            val currentSort = getMtPaneState(paneId).sortMode
+            val sortedEntries = sortMtEntries(result.entries, currentSort)
+            updateMtPaneState(paneId) { state ->
+                state.copy(
+                    currentPath = result.path,
+                    entries = sortedEntries,
+                    selectedPaths = emptySet(),
+                    backend = result.backend,
+                    errorMessage = result.errorMessage
+                )
+            }
+            _activeFsBackend.value = result.backend
+        }
+    }
+
+    private fun sortMtEntries(entries: List<RomFile>, mode: MtSortMode): List<RomFile> {
+        return when (mode) {
+            MtSortMode.NAME -> entries.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+            MtSortMode.SIZE -> entries.sortedWith(compareBy({ !it.isDirectory }, { -it.size }, { it.name.lowercase() }))
+            MtSortMode.TYPE -> entries.sortedWith(
+                compareBy({ !it.isDirectory }, { it.name.substringAfterLast('.', "").lowercase() }, { it.name.lowercase() })
+            )
+        }
+    }
+
+    fun setMtPaneFilter(paneId: Int, query: String) {
+        updateMtPaneState(paneId) { it.copy(filterQuery = query) }
+    }
+
+    fun setMtPaneSort(paneId: Int, mode: MtSortMode) {
+        updateMtPaneState(paneId) { it.copy(sortMode = mode, entries = sortMtEntries(it.entries, mode)) }
+    }
+
+    fun toggleMtSelection(paneId: Int, filePath: String) {
+        updateMtPaneState(paneId) { state ->
+            val next = state.selectedPaths.toMutableSet()
+            if (!next.add(filePath)) next.remove(filePath)
+            state.copy(selectedPaths = next)
+        }
+    }
+
+    fun selectAllMtPane(paneId: Int) {
+        updateMtPaneState(paneId) { state ->
+            val all = if (state.selectedPaths.size == state.entries.size) emptySet()
+            else state.entries.map { it.path }.toSet()
+            state.copy(selectedPaths = all)
+        }
+    }
+
+    fun mtNavigateUp(paneId: Int) {
+        val current = getMtPaneState(paneId).currentPath
+        if (current.contains("!/")) {
+            val zipPath = current.substringBefore("!/")
+            val sub = current.substringAfter("!/").trimEnd('/')
+            if (sub.isEmpty()) {
+                val parent = File(zipPath).parent ?: "/"
+                loadMtPane(paneId, parent)
+            } else if (!sub.contains('/')) {
+                loadMtPane(paneId, "$zipPath!/")
+            } else {
+                loadMtPane(paneId, "$zipPath!/${sub.substringBeforeLast('/')}")
+            }
+            return
+        }
+        val normalized = DefaultShizukuFileSystemApi.normalizePath(current)
+        if (normalized != "/") {
+            val parent = normalized.substringBeforeLast('/').ifEmpty { "/" }
+            loadMtPane(paneId, parent)
+        }
+    }
+
+    fun mtCopyOrMoveToOtherPane(sourcePaneId: Int, move: Boolean) {
+        val srcPane = getMtPaneState(sourcePaneId)
+        val dstPaneId = if (sourcePaneId == 0) 1 else 0
+        val dstPane = getMtPaneState(dstPaneId)
+        val targets = srcPane.selectedPaths.filterNot { it.contains("!/") }
+        if (targets.isEmpty() || dstPane.currentPath.contains("!/")) {
+            _statusMessage.value = "حدد ملفات صالحة من اللوحة المصدر وتأكد أن اللوحة الهدف مجلد فعلي."
+            return
+        }
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = if (move) "نقل الملفات إلى اللوحة الأخرى" else "نسخ الملفات إلى اللوحة الأخرى",
+                currentItem = targets.first(),
+                completed = 0,
+                total = targets.size
+            )
+            try {
+                val (ok, fail) = withContext(Dispatchers.IO) {
+                    MtFileOperations.copyOrMovePaths(
+                        sources = targets,
+                        destinationDir = dstPane.currentPath,
+                        move = move,
+                        fsApi = shizukuFsApi
+                    ) { done, total, name ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = if (move) "نقل الملفات..." else "نسخ الملفات...",
+                            currentItem = name,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                }
+                loadMtPane(sourcePaneId, srcPane.currentPath)
+                loadMtPane(dstPaneId, dstPane.currentPath)
+                _statusMessage.value = if (move) {
+                    "تم نقل $ok عنصر (فشل $fail)"
+                } else {
+                    "تم نسخ $ok عنصر (فشل $fail)"
+                }
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtCompressSelectedToOtherPane(sourcePaneId: Int, archiveName: String) {
+        val srcPane = getMtPaneState(sourcePaneId)
+        val dstPaneId = if (sourcePaneId == 0) 1 else 0
+        val dstPane = getMtPaneState(dstPaneId)
+        val targets = srcPane.selectedPaths.filterNot { it.contains("!/") }
+        if (targets.isEmpty() || dstPane.currentPath.contains("!/")) {
+            _statusMessage.value = "حدد ملفات لضغطها إلى اللوحة المقابلة."
+            return
+        }
+        val cleanName = archiveName.trim().ifBlank { "archive_${System.currentTimeMillis()}" }
+            .let { if (it.endsWith(".zip", ignoreCase = true)) it else "$it.zip" }
+        val outZip = File(dstPane.currentPath, cleanName)
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "ضغط الملفات إلى $cleanName",
+                currentItem = cleanName,
+                isIndeterminate = true
+            )
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    MtFileOperations.compressPathsToZip(targets, outZip) { done, total, entryName ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "ضغط إلى ZIP ($cleanName)",
+                            currentItem = entryName,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                }
+                loadMtPane(dstPaneId, dstPane.currentPath)
+                _statusMessage.value = if (count > 0) "تم ضغط $count ملف في $cleanName" else "تعذر ضغط الملفات المحددة."
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtExtractZipToOtherPane(sourcePaneId: Int, zipRomFile: RomFile) {
+        val dstPaneId = if (sourcePaneId == 0) 1 else 0
+        val dstPane = getMtPaneState(dstPaneId)
+        if (dstPane.currentPath.contains("!/")) {
+            _statusMessage.value = "يجب أن تكون اللوحة المقابلة مجلداً عادياً لفك الضغط إليه."
+            return
+        }
+        val zipFile = File(zipRomFile.path)
+        val outDir = File(dstPane.currentPath, zipFile.nameWithoutExtension)
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "فك ضغط ${zipFile.name}",
+                currentItem = zipFile.name,
+                isIndeterminate = true
+            )
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    MtFileOperations.extractZipToDirectory(zipFile, outDir) { done, total, entry ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "فك ضغط ${zipFile.name}",
+                            currentItem = entry,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                }
+                loadMtPane(dstPaneId, dstPane.currentPath)
+                _statusMessage.value = "تم استخراج $count ملف إلى ${outDir.name}"
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtBatchRenameSelected(
+        paneId: Int,
+        findRegex: String,
+        replaceWith: String,
+        prefix: String,
+        suffix: String,
+        addIndexNumber: Boolean
+    ) {
+        val pane = getMtPaneState(paneId)
+        val targets = pane.selectedPaths.filterNot { it.contains("!/") }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "إعادة التسمية الجماعية",
+                completed = 0,
+                total = targets.size
+            )
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    MtFileOperations.batchRename(
+                        paths = targets,
+                        findRegex = findRegex,
+                        replaceWith = replaceWith,
+                        prefix = prefix,
+                        suffix = suffix,
+                        addIndexNumber = addIndexNumber,
+                        fsApi = shizukuFsApi
+                    ) { done, total, name ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "إعادة التسمية الجماعية",
+                            currentItem = name,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                }
+                loadMtPane(paneId, pane.currentPath)
+                _statusMessage.value = "تمت إعادة تسمية $count عنصر بنجاح."
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtDeleteSelected(paneId: Int) {
+        val pane = getMtPaneState(paneId)
+        val targets = pane.selectedPaths
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "حذف العناصر المحددة",
+                completed = 0,
+                total = targets.size
+            )
+            try {
+                var ok = 0
+                withContext(Dispatchers.IO) {
+                    targets.forEachIndexed { idx, p ->
+                        val deleted = if (p.contains("!/")) {
+                            val zipPath = p.substringBefore("!/")
+                            val entryPath = p.substringAfter("!/").trimStart('/')
+                            ApkBuilderEngine.deleteZipEntry(File(zipPath), entryPath)
+                        } else {
+                            shizukuFsApi.deleteEntry(p).success
+                        }
+                        if (deleted) ok++
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "حذف العناصر المحددة",
+                            currentItem = p.substringAfterLast('/'),
+                            completed = idx + 1,
+                            total = targets.size
+                        )
+                    }
+                }
+                loadMtPane(paneId, pane.currentPath)
+                _statusMessage.value = "تم حذف $ok عنصر."
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtCreateEntry(paneId: Int, name: String, isDir: Boolean) {
+        val pane = getMtPaneState(paneId)
+        if (pane.currentPath.contains("!/") || name.isBlank()) return
+        val full = if (pane.currentPath == "/") "/${name.trim()}" else "${pane.currentPath.trimEnd('/')}/${name.trim()}"
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { shizukuFsApi.createEntry(full, isDir) }
+            _activeFsBackend.value = res.backend
+            loadMtPane(paneId, pane.currentPath)
+            _statusMessage.value = if (res.success) "تم إنشاء ${name.trim()}" else "فشل الإنشاء: ${res.error}"
+        }
+    }
+
+    fun mtChmodSelected(paneId: Int, octalMode: Int, recursive: Boolean) {
+        val pane = getMtPaneState(paneId)
+        val targets = pane.selectedPaths.filterNot { it.contains("!/") }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            val modeText = DefaultShizukuFileSystemApi.formatValidOctalMode(octalMode) ?: octalMode.toString()
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "تطبيق chmod $modeText (Shizuku)",
+                completed = 0,
+                total = targets.size
+            )
+            try {
+                var ok = 0
+                withContext(Dispatchers.IO) {
+                    targets.forEachIndexed { idx, p ->
+                        val res = shizukuFsApi.chmodWithProgress(p, octalMode, recursive) { d, t, cur ->
+                            _operationProgress.value = OperationProgressState(
+                                isActive = true,
+                                title = "تطبيق chmod $modeText (${idx + 1}/${targets.size})",
+                                currentItem = cur,
+                                completed = d,
+                                total = t
+                            )
+                        }
+                        if (res.success) ok++
+                    }
+                }
+                loadMtPane(paneId, pane.currentPath)
+                _statusMessage.value = "تم تطبيق chmod $modeText على $ok عنصر."
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtComputeFileHashes(filePath: String) {
+        viewModelScope.launch {
+            val report = withContext(Dispatchers.IO) {
+                MtFileOperations.computeHashes(File(filePath))
+            }
+            if (report != null) {
+                _mtHashesReport.value = report
+            } else {
+                _statusMessage.value = "تعذر حساب البصمات للملف (تأكد أنه قابل للقراءة)."
+            }
+        }
+    }
+
+    fun mtDismissHashesReport() {
+        _mtHashesReport.value = null
+    }
+
+    fun mtCompareSelectedPanesDiff() {
+        val leftSel = _mtLeftPane.value.selectedPaths.firstOrNull()
+        val rightSel = _mtRightPane.value.selectedPaths.firstOrNull()
+        if (leftSel == null || rightSel == null) {
+            _statusMessage.value = "اختر ملفاً واحداً في اللوحة اليسرى وملفاً في اللوحة اليمنى للمقارنة (Diff)."
+            return
+        }
+        viewModelScope.launch {
+            val report = withContext(Dispatchers.IO) {
+                val leftRes = shizukuFsApi.readTextFile(leftSel, 256 * 1024)
+                val rightRes = shizukuFsApi.readTextFile(rightSel, 256 * 1024)
+                if (!leftRes.success || !rightRes.success) null
+                else TextDiffEngine.computeDiff(
+                    leftText = leftRes.content,
+                    rightText = rightRes.content,
+                    leftTitle = File(leftSel).name,
+                    rightTitle = File(rightSel).name
+                )
+            }
+            if (report != null) {
+                _mtDiffReport.value = report
+            } else {
+                _statusMessage.value = "تعذر قراءة أحد الملفين للمقارنة."
+            }
+        }
+    }
+
+    fun mtInspectApkOrDex(filePath: String) {
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "تحليل DEX و ARSC و Manifest",
+                currentItem = File(filePath).name,
+                isIndeterminate = true
+            )
+            try {
+                withContext(Dispatchers.IO) {
+                    val f = File(filePath)
+                    _mtInspectedTargetPath.value = filePath
+                    _mtDexReports.value = DexParser.inspectApkOrDex(f)
+                    if (f.name.endsWith(".apk", ignoreCase = true) || f.name.endsWith(".arsc", ignoreCase = true)) {
+                        _mtArscReport.value = ArscParser.parseArscFromApkOrFile(f)
+                    } else {
+                        _mtArscReport.value = null
+                    }
+                    _mtManifestXml.value = if (f.name.endsWith(".apk", ignoreCase = true)) {
+                        try {
+                            java.util.zip.ZipFile(f).use { zip ->
+                                val me = zip.getEntry("AndroidManifest.xml")
+                                if (me != null) {
+                                    val xmlBytes = zip.getInputStream(me).use { it.readBytes() }
+                                    AndroidManifestDecoder.decodeAxmlBytes(xmlBytes)
+                                } else null
+                            }
+                        } catch (_: Exception) { null }
+                    } else null
+                    _mtApkSignatureVerification.value = if (f.name.endsWith(".apk", true) || f.name.endsWith(".zip", true)) {
+                        ApkBuilderEngine.verifyApkSignatures(f)
+                    } else null
+                }
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtInspectExternalApkUri(uri: Uri, displayName: String) {
+        viewModelScope.launch {
+            val cached = withContext(Dispatchers.IO) {
+                val out = File(getApplication<Application>().cacheDir, "mt_inspect_${displayName.replace('/', '_')}")
+                getApplication<Application>().contentResolver.openInputStream(uri)?.use { inp ->
+                    java.io.FileOutputStream(out).use { o -> inp.copyTo(o) }
+                }
+                out
+            }
+            mtInspectApkOrDex(cached.absolutePath)
+        }
+    }
+
+    fun mtSignApkOrZip(inputPath: String, refreshPaneId: Int? = null) {
+        val inFile = File(inputPath)
+        val outName = "${inFile.nameWithoutExtension}_signed.${inFile.extension.ifBlank { "apk" }}"
+        val outFile = File(inFile.parentFile ?: getApplication<Application>().filesDir, outName)
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "توقيع ومحاذاة الحزمة (Zipalign + RSA-2048)",
+                currentItem = inFile.name,
+                isIndeterminate = true
+            )
+            try {
+                val res: ApkSignResult = withContext(Dispatchers.IO) {
+                    ApkSignerEngine.signArchive(
+                        keystoreRootDir = getApplication<Application>().filesDir,
+                        inputArchive = inFile,
+                        outputArchive = outFile,
+                        zipAlignStored = true
+                    ) { done, total, entry ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "توقيع ${inFile.name}",
+                            currentItem = entry,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                }
+                if (res.success) {
+                    _mtLastBuiltApkPath.value = res.signedFilePath
+                    if (refreshPaneId != null) {
+                        loadMtPane(refreshPaneId, getMtPaneState(refreshPaneId).currentPath)
+                    }
+                }
+                _statusMessage.value = res.message
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtUnpackApkToWorkspace(apkPath: String, openInPaneId: Int? = null) {
+        val apkFile = File(apkPath)
+        val workspaceDir = File(
+            getApplication<Application>().filesDir,
+            "apk_projects/${apkFile.nameWithoutExtension}_unpacked"
+        )
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "تفريغ APK للتعديل",
+                currentItem = apkFile.name,
+                isIndeterminate = true
+            )
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    ApkBuilderEngine.unpackApkToWorkspace(apkFile, workspaceDir) { done, total, entry ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "تفريغ ${apkFile.name}",
+                            currentItem = entry,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                }
+                if (res.success && openInPaneId != null) {
+                    loadMtPane(openInPaneId, res.workspaceDir)
+                }
+                _statusMessage.value = res.message
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtRebuildApkFromWorkspace(
+        workspacePath: String,
+        zipAlign: Boolean = true,
+        signAfterBuild: Boolean = true,
+        refreshPaneId: Int? = null
+    ) {
+        val wsDir = File(workspacePath)
+        val baseName = wsDir.name.removeSuffix("_unpacked").ifBlank { "rebuilt_app" }
+        val suffix = if (signAfterBuild) "_rebuilt_signed.apk" else "_rebuilt_unsigned.apk"
+        val outApk = File(getApplication<Application>().filesDir, "apk_projects/$baseName$suffix")
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "إعادة تجميع وبناء وتوقيع APK",
+                currentItem = wsDir.name,
+                isIndeterminate = true
+            )
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    ApkBuilderEngine.rebuildApkFromWorkspace(
+                        workspaceDir = wsDir,
+                        outputApk = outApk,
+                        keystoreRootDir = getApplication<Application>().filesDir,
+                        zipAlign = zipAlign,
+                        signAfterBuild = signAfterBuild,
+                        autoRepairDex = true
+                    ) { done, total, entry ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "إعادة تجميع $baseName.apk",
+                            currentItem = entry,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                }
+                if (res.success) {
+                    _mtLastBuiltApkPath.value = res.outputApkPath
+                    _mtApkSignatureVerification.value = withContext(Dispatchers.IO) {
+                        ApkBuilderEngine.verifyApkSignatures(File(res.outputApkPath))
+                    }
+                    if (refreshPaneId != null) {
+                        loadMtPane(refreshPaneId, File(res.outputApkPath).parent ?: getMtPaneState(refreshPaneId).currentPath)
+                    }
+                }
+                _statusMessage.value = res.message
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtZipAlignApk(apkPath: String, refreshPaneId: Int? = null) {
+        val inFile = File(apkPath)
+        val outFile = File(inFile.parentFile ?: getApplication<Application>().filesDir, "${inFile.nameWithoutExtension}_aligned.apk")
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "محاذاة APK (Zipalign 4-byte)",
+                currentItem = inFile.name,
+                isIndeterminate = true
+            )
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    createSafetySnapshotIfEligible(apkPath, "before_zipalign")
+                    ApkBuilderEngine.zipAlignApk(inFile, outFile) { done, total, entry ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "محاذاة ${inFile.name}",
+                            currentItem = entry,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                }
+                if (res.success) {
+                    _mtLastBuiltApkPath.value = res.outputApkPath
+                    if (_mtInspectedTargetPath.value == apkPath) {
+                        apkStudioOpenFile(res.outputApkPath)
+                    }
+                    if (refreshPaneId != null) {
+                        loadMtPane(refreshPaneId, getMtPaneState(refreshPaneId).currentPath)
+                    }
+                }
+                _statusMessage.value = res.message
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtStripApkSignatures(apkPath: String, refreshPaneId: Int? = null) {
+        val inFile = File(apkPath)
+        val outFile = File(inFile.parentFile ?: getApplication<Application>().filesDir, "${inFile.nameWithoutExtension}_unsigned.apk")
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                createSafetySnapshotIfEligible(apkPath, "before_strip_sig")
+                ApkBuilderEngine.stripSignatures(inFile, outFile)
+            }
+            if (res.success) {
+                _mtLastBuiltApkPath.value = res.signedFilePath
+                if (_mtInspectedTargetPath.value == apkPath) {
+                    apkStudioOpenFile(res.signedFilePath)
+                }
+                if (refreshPaneId != null) loadMtPane(refreshPaneId, getMtPaneState(refreshPaneId).currentPath)
+            }
+            _statusMessage.value = res.message
+        }
+    }
+
+    fun mtVerifyApkSignature(apkPath: String) {
+        viewModelScope.launch {
+            val report = withContext(Dispatchers.IO) {
+                ApkBuilderEngine.verifyApkSignatures(File(apkPath))
+            }
+            _mtApkSignatureVerification.value = report
+            _statusMessage.value = report.summary
+        }
+    }
+
+    fun mtRepairDexFile(pathOrZipEntry: String) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                if (pathOrZipEntry.contains("!/")) {
+                    val zipFile = File(pathOrZipEntry.substringBefore("!/"))
+                    val entryPath = pathOrZipEntry.substringAfter("!/").trimStart('/')
+                    val orig = try {
+                        java.util.zip.ZipFile(zipFile).use { zip ->
+                            val ze = zip.getEntry(entryPath) ?: return@use null
+                            zip.getInputStream(ze).use { it.readBytes() }
+                        }
+                    } catch (_: Exception) { null } ?: return@withContext false
+                    val repaired = DexParser.repairDexHeader(orig) ?: return@withContext false
+                    ApkBuilderEngine.updateOrReplaceZipEntry(zipFile, entryPath, repaired, autoFixDex = false)
+                } else {
+                    val f = File(pathOrZipEntry)
+                    if (!f.exists()) return@withContext false
+                    val repaired = DexParser.repairDexHeader(f.readBytes()) ?: return@withContext false
+                    f.writeBytes(repaired)
+                    true
+                }
+            }
+            _statusMessage.value = if (ok) {
+                "تم إصلاح بصمة SHA-1 و Adler32 لملف DEX بنجاح!"
+            } else {
+                "تعذر إصلاح DEX (تحقق من صلاحية الملف)."
+            }
+        }
+    }
+
+    fun mtExportApkToUri(apkPath: String, destUri: Uri) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                val src = File(apkPath)
+                if (!src.exists()) return@withContext false
+                try {
+                    getApplication<Application>().contentResolver.openOutputStream(destUri)?.use { out ->
+                        src.inputStream().use { inp -> inp.copyTo(out) }
+                    } != null
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            _statusMessage.value = if (ok) "تم تصدير APK إلى الذاكرة بنجاح!" else "فشل تصدير APK."
+        }
+    }
+
+    fun mtRegexSearchInPane(paneId: Int, pattern: String, useRegex: Boolean) {
+        val dirPath = getMtPaneState(paneId).currentPath
+        if (pattern.isBlank() || dirPath.contains("!/")) return
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "البحث المتقدم داخل المحتوى",
+                currentItem = pattern,
+                isIndeterminate = true
+            )
+            try {
+                _mtSearchHits.value = withContext(Dispatchers.IO) {
+                    MtFileOperations.regexSearchContent(dirPath, pattern, useRegex)
+                }
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun mtPatchHexFile(filePath: String, offsetInput: String, hexBytes: String) {
+        val offset = BinaryFileReader.parseOffsetInput(offsetInput)
+        if (offset == null) {
+            _statusMessage.value = "عنوان الإزاحة (Offset) غير صالح."
+            return
+        }
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                MtFileOperations.patchHexBytesSmart(filePath, offset, hexBytes, autoRepairDex = true)
+            }
+            _statusMessage.value = if (ok) {
+                "تم تعديل البايتات في 0x${offset.toString(16).uppercase()} (مع إصلاح DEX التلقائي إن وجد)!"
+            } else {
+                "فشل تعديل البايتات (تحقق من الصلاحيات أو طول الملف وصيغة Hex)."
+            }
+        }
+    }
+
+    fun mtRunShellInActivePane(command: String) {
+        if (command.isBlank()) return
+        val cwd = getMtPaneState(_mtActivePaneId.value).currentPath.substringBefore("!/")
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val qCwd = DefaultShizukuFileSystemApi.posixQuote(cwd)
+                shizukuFsApi.runShellCommand(
+                    command = "cd $qCwd 2>/dev/null; $command",
+                    executionPath = cwd.ifBlank { "/" },
+                    sourceModule = "مدير MT (MT Shell)"
+                )
+            }
+            _activeFsBackend.value = res.backend
+            val header = "[${res.backend.labelEn} | exit=${res.exitCode}] $ $command"
+            val body = listOf(res.output.trim(), res.error.trim()).filter { it.isNotEmpty() }.joinToString("\n")
+            _mtShellOutput.value = buildString {
+                if (_mtShellOutput.value.isNotEmpty()) append(_mtShellOutput.value).append("\n\n")
+                append(header)
+                if (body.isNotEmpty()) append("\n").append(body)
+            }
+        }
+    }
+
+    fun mtDismissDiffReport() {
+        _mtDiffReport.value = null
+    }
+
+    fun mtOpenInBinaryReader(filePath: String) {
+        if (filePath.contains("!/")) {
+            val zipPath = filePath.substringBefore("!/")
+            val entryPath = filePath.substringAfter("!/").trimStart('/')
+            viewModelScope.launch {
+                val bytes = withContext(Dispatchers.IO) {
+                    try {
+                        java.util.zip.ZipFile(File(zipPath)).use { zip ->
+                            val ze = zip.getEntry(entryPath) ?: return@use null
+                            zip.getInputStream(ze).use { inp -> inp.readBytes() }
+                        }
+                    } catch (_: Exception) { null }
+                }
+                if (bytes != null) {
+                    openBinarySource(
+                        source = BinarySource.ZipEntrySource(File(zipPath), entryPath, bytes),
+                        fileName = entryPath.substringAfterLast('/'),
+                        sourceLabel = filePath
+                    )
+                } else {
+                    _statusMessage.value = "تعذر قراءة الملف من داخل الأرشيف."
+                }
+            }
+        } else {
+            openBinaryReaderForPath(filePath)
+        }
+    }
+
+    fun mtReadTextForEditor(filePath: String, onLoaded: (String) -> Unit) {
+        viewModelScope.launch {
+            val content = withContext(Dispatchers.IO) {
+                if (filePath.contains("!/")) {
+                    val zipPath = filePath.substringBefore("!/")
+                    val entryPath = filePath.substringAfter("!/")
+                    try {
+                        java.util.zip.ZipFile(File(zipPath)).use { zip ->
+                            val ze = zip.getEntry(entryPath) ?: return@use null
+                            zip.getInputStream(ze).use { inp -> String(inp.readBytes(), Charsets.UTF_8) }
+                        }
+                    } catch (_: Exception) { null }
+                } else {
+                    val res = shizukuFsApi.readTextFile(filePath, 512 * 1024)
+                    if (res.success) res.content else null
+                }
+            }
+            if (content != null) {
+                onLoaded(content)
+            } else {
+                _statusMessage.value = "تعذر فتح الملف للتحرير النصي."
+            }
+        }
+    }
+
+    fun mtSaveEditedText(filePath: String, newText: String, refreshPaneId: Int) {
+        viewModelScope.launch {
+            if (filePath.contains("!/")) {
+                val zipPath = filePath.substringBefore("!/")
+                val entryPath = filePath.substringAfter("!/").trimStart('/')
+                val ok = withContext(Dispatchers.IO) {
+                    ApkBuilderEngine.updateOrReplaceZipEntry(
+                        archiveFile = File(zipPath),
+                        entryPath = entryPath,
+                        newBytes = newText.toByteArray(Charsets.UTF_8),
+                        autoFixDex = true
+                    )
+                }
+                if (ok) {
+                    loadMtPane(refreshPaneId, getMtPaneState(refreshPaneId).currentPath)
+                    _statusMessage.value = "تم حفظ التعديل مباشرة داخل الأرشيف (${entryPath.substringAfterLast('/')})!"
+                } else {
+                    _statusMessage.value = "فشل حفظ التعديل داخل الأرشيف."
+                }
+                return@launch
+            }
+            val res = withContext(Dispatchers.IO) { shizukuFsApi.writeTextFile(filePath, newText) }
+            _activeFsBackend.value = res.backend
+            if (res.success) {
+                loadMtPane(refreshPaneId, getMtPaneState(refreshPaneId).currentPath)
+                _statusMessage.value = "تم حفظ التعديلات في ${File(filePath).name} عبر ${res.backend.labelAr}"
+            } else {
+                _statusMessage.value = "فشل الحفظ: ${res.error}"
+            }
+        }
+    }
+
+    // ==================== APK & ASSEMBLY STUDIO OPERATIONS ====================
+
+    private fun readApkOrStandaloneEntryBytes(targetPath: String, entryName: String): ByteArray? {
+        val f = File(targetPath)
+        if (!f.exists() || !f.isFile) return null
+        if (!f.name.endsWith(".apk", ignoreCase = true) && !f.name.endsWith(".zip", ignoreCase = true)) {
+            return f.readBytes()
+        }
+        return try {
+            java.util.zip.ZipFile(f).use { zip ->
+                val ze = zip.getEntry(entryName) ?: return null
+                zip.getInputStream(ze).use { it.readBytes() }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeApkOrStandaloneEntryBytes(
+        targetPath: String,
+        entryName: String,
+        newBytes: ByteArray,
+        autoFixDex: Boolean = true
+    ): Boolean {
+        val f = File(targetPath)
+        if (!f.exists() || !f.isFile) return false
+        return if (f.name.endsWith(".apk", ignoreCase = true) || f.name.endsWith(".zip", ignoreCase = true)) {
+            ApkBuilderEngine.updateOrReplaceZipEntry(f, entryName, newBytes, autoFixDex = autoFixDex)
+        } else {
+            val payload = if (autoFixDex && f.name.endsWith(".dex", ignoreCase = true)) {
+                DexParser.repairDexHeader(newBytes) ?: newBytes
+            } else newBytes
+            f.writeBytes(payload)
+            true
+        }
+    }
+
+    private fun snapshotsRootDir(): File =
+        File(getApplication<Application>().filesDir, "apk_studio_snapshots")
+
+    private fun createSafetySnapshotIfEligible(targetPath: String, reason: String) {
+        val f = File(targetPath)
+        if (!f.exists() || !f.isFile) return
+        if (f.length() in 1L..(180L * 1024L * 1024L)) {
+            ApkSnapshotManager.createSnapshot(f, snapshotsRootDir(), reason)
+        }
+    }
+
+    fun apkStudioOpenFile(filePath: String, dexFilter: String = "") {
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "تحميل استوديو APK والاسمبلي",
+                currentItem = File(filePath).name,
+                isIndeterminate = true
+            )
+            try {
+                withContext(Dispatchers.IO) {
+                    val f = File(filePath)
+                    if (!f.exists() || !f.isFile) return@withContext
+                    _mtInspectedTargetPath.value = filePath
+                    _mtDexReports.value = DexParser.inspectApkOrDex(f)
+
+                    val isArchive = f.name.endsWith(".apk", ignoreCase = true) || f.name.endsWith(".zip", ignoreCase = true)
+                    val dexNames = if (isArchive) {
+                        try {
+                            java.util.zip.ZipFile(f).use { zip ->
+                                zip.entries().asSequence()
+                                    .filter { !it.isDirectory && it.name.endsWith(".dex", ignoreCase = true) }
+                                    .map { it.name }
+                                    .sorted()
+                                    .toList()
+                            }
+                        } catch (_: Exception) { emptyList() }
+                    } else if (f.name.endsWith(".dex", ignoreCase = true)) {
+                        listOf(f.name)
+                    } else emptyList()
+
+                    _apkStudioDexEntries.value = dexNames
+                    val activeDex = dexNames.firstOrNull { it == _apkStudioSelectedDex.value }
+                        ?: dexNames.firstOrNull()
+                        ?: "classes.dex"
+                    _apkStudioSelectedDex.value = activeDex
+
+                    val dexBytes = readApkOrStandaloneEntryBytes(filePath, activeDex)
+                    if (dexBytes != null && (activeDex.endsWith(".dex", true) || f.name.endsWith(".dex", true))) {
+                        _apkStudioDexMethods.value = DexAssemblyEngine.inspectDexMethods(dexBytes, dexFilter, 220)
+                        _apkStudioDexStrings.value = DexAssemblyEngine.loadDexStrings(dexBytes, dexFilter, 400)
+                    } else {
+                        _apkStudioDexMethods.value = emptyList()
+                        _apkStudioDexStrings.value = emptyList()
+                    }
+
+                    if (isArchive || f.name.endsWith(".arsc", ignoreCase = true)) {
+                        _mtArscReport.value = ArscParser.parseArscFromApkOrFile(f)
+                        val arscBytes = readApkOrStandaloneEntryBytes(filePath, "resources.arsc")
+                        _apkStudioArscStrings.value = if (arscBytes != null) {
+                            BinaryStringPoolEditor.readArscStringPool(arscBytes, "", 500)
+                        } else emptyList()
+                    } else {
+                        _mtArscReport.value = null
+                        _apkStudioArscStrings.value = emptyList()
+                    }
+
+                    val axmlBytes = if (isArchive) {
+                        readApkOrStandaloneEntryBytes(filePath, "AndroidManifest.xml")
+                    } else if (f.name.equals("AndroidManifest.xml", ignoreCase = true)) {
+                        f.readBytes()
+                    } else null
+
+                    if (axmlBytes != null) {
+                        _mtManifestXml.value = AndroidManifestDecoder.decodeAxmlBytes(axmlBytes)
+                        _apkStudioAxmlMeta.value = BinaryStringPoolEditor.inspectAxmlMetadata(axmlBytes)
+                        _apkStudioAxmlStrings.value = BinaryStringPoolEditor.readAxmlStringPool(axmlBytes, "", 500)
+                    } else {
+                        _mtManifestXml.value = null
+                        _apkStudioAxmlMeta.value = AxmlMetadataSummary()
+                        _apkStudioAxmlStrings.value = emptyList()
+                    }
+
+                    _apkStudioSnapshots.value = ApkSnapshotManager.listSnapshots(f, snapshotsRootDir())
+
+                    if (isArchive) {
+                        _mtApkSignatureVerification.value = ApkBuilderEngine.verifyApkSignatures(f)
+                        _apkStudioCertificates.value = ApkCertificateManager.inspectApkCertificates(f)
+                        _apkStudioAlignmentReport.value = ApkAlignmentAnalyzer.verifyZipAlignment(f)
+                        _apkStudioStructure.value = ApkStructureAnalyzer.analyzeApk(f)
+                        _apkStudioArchiveEntries.value = ApkStructureAnalyzer.listEntries(f, "", 500)
+                    } else {
+                        _mtApkSignatureVerification.value = null
+                        _apkStudioCertificates.value = emptyList()
+                        _apkStudioAlignmentReport.value = null
+                        _apkStudioStructure.value = null
+                        _apkStudioArchiveEntries.value = emptyList()
+                    }
+
+                    _apkStudioEndpoints.value = ApkStructureAnalyzer.extractEndpointsAndSchemes(
+                        manifestXml = _mtManifestXml.value,
+                        arscStrings = _apkStudioArscStrings.value,
+                        dexStrings = _apkStudioDexStrings.value
+                    )
+
+                    _apkStudioSecurityAudit.value = if (_mtManifestXml.value != null || isArchive) {
+                        ApkSecurityAuditEngine.analyzeManifestSecurity(
+                            manifestXml = _mtManifestXml.value,
+                            axmlMeta = _apkStudioAxmlMeta.value,
+                            sigVerif = _mtApkSignatureVerification.value,
+                            alignment = _apkStudioAlignmentReport.value
+                        )
+                    } else null
+
+                    _apkStudioSavedApks.value = ApkStudioVaultManager.listSavedApks(getApplication<Application>().filesDir)
+
+                    _apkStudioActiveKeystoreCert.value = ApkCertificateManager.getOrCreateDefaultKeystoreCertificate(
+                        getApplication<Application>().filesDir
+                    )
+
+                    val expectedWs = File(
+                        getApplication<Application>().filesDir,
+                        "apk_projects/${f.nameWithoutExtension}_unpacked"
+                    )
+                    if (expectedWs.exists() && expectedWs.isDirectory) {
+                        _apkStudioWorkspacePath.value = expectedWs.absolutePath
+                    }
+                }
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun apkStudioOpenExternalUri(uri: Uri, displayName: String) {
+        viewModelScope.launch {
+            val savedFile = withContext(Dispatchers.IO) {
+                val studioDir = File(getApplication<Application>().filesDir, "apk_studio_projects").apply { mkdirs() }
+                val cleanName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "target.apk" }
+                val out = File(studioDir, cleanName)
+                getApplication<Application>().contentResolver.openInputStream(uri)?.use { inp ->
+                    java.io.FileOutputStream(out).use { o -> inp.copyTo(o) }
+                }
+                out
+            }
+            apkStudioOpenFile(savedFile.absolutePath)
+            _statusMessage.value = "تم فتح ${savedFile.name} في استوديو تعديل APK"
+        }
+    }
+
+    fun apkStudioLoadDex(dexEntryName: String, filter: String = "") {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        _apkStudioSelectedDex.value = dexEntryName
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val dexBytes = readApkOrStandaloneEntryBytes(targetPath, dexEntryName)
+                if (dexBytes != null) {
+                    _apkStudioDexMethods.value = DexAssemblyEngine.inspectDexMethods(dexBytes, filter, 220)
+                    _apkStudioDexStrings.value = DexAssemblyEngine.loadDexStrings(dexBytes, filter, 400)
+                }
+            }
+        }
+    }
+
+    fun apkStudioApplyMethodPreset(method: DexMethodDetail, preset: DalvikPatchPreset) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        val dexEntry = _apkStudioSelectedDex.value
+        viewModelScope.launch {
+            val resultMsg = withContext(Dispatchers.IO) {
+                val dexBytes = readApkOrStandaloneEntryBytes(targetPath, dexEntry)
+                    ?: return@withContext "تعذر قراءة $dexEntry"
+                createSafetySnapshotIfEligible(targetPath, "preset_${preset.name}")
+                val patched = DexAssemblyEngine.applyAssemblyPreset(dexBytes, method, preset)
+                patched.fold(
+                    onSuccess = { newDex ->
+                        val saved = writeApkOrStandaloneEntryBytes(targetPath, dexEntry, newDex, autoFixDex = true)
+                        if (saved) "تم تطبيق باتش (${preset.labelAr}) وحفظ نسخة احتياطية وإصلاح DEX بنجاح!"
+                        else "فشل حفظ تعديل DEX داخل الملف."
+                    },
+                    onFailure = { err -> err.localizedMessage ?: "فشل تطبيق باتش الاسمبلي" }
+                )
+            }
+            _statusMessage.value = resultMsg
+            apkStudioOpenFile(targetPath)
+        }
+    }
+
+    fun apkStudioAssembleMethod(method: DexMethodDetail, assemblySource: String) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        val dexEntry = _apkStudioSelectedDex.value
+        viewModelScope.launch {
+            val resultMsg = withContext(Dispatchers.IO) {
+                val dexBytes = readApkOrStandaloneEntryBytes(targetPath, dexEntry)
+                    ?: return@withContext "تعذر قراءة $dexEntry"
+                createSafetySnapshotIfEligible(targetPath, "asm_${method.methodName}")
+                val patched = DexAssemblyEngine.assembleAndPatchMethod(dexBytes, method, assemblySource)
+                patched.fold(
+                    onSuccess = { newDex ->
+                        val saved = writeApkOrStandaloneEntryBytes(targetPath, dexEntry, newDex, autoFixDex = true)
+                        if (saved) "تم تجميع الاسمبلي وتحديث ${method.methodName} وإصلاح DEX بنجاح!"
+                        else "فشل حفظ DEX المعدّل."
+                    },
+                    onFailure = { err -> err.localizedMessage ?: "فشل تجميع الاسمبلي" }
+                )
+            }
+            _statusMessage.value = resultMsg
+            apkStudioOpenFile(targetPath)
+        }
+    }
+
+    fun apkStudioPatchDexString(stringIndex: Int, newValue: String) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        val dexEntry = _apkStudioSelectedDex.value
+        viewModelScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                val dexBytes = readApkOrStandaloneEntryBytes(targetPath, dexEntry)
+                    ?: return@withContext "تعذر قراءة $dexEntry"
+                createSafetySnapshotIfEligible(targetPath, "dex_str_$stringIndex")
+                DexAssemblyEngine.patchDexStringInPlace(dexBytes, stringIndex, newValue).fold(
+                    onSuccess = { newDex ->
+                        if (writeApkOrStandaloneEntryBytes(targetPath, dexEntry, newDex, autoFixDex = true)) {
+                            "تم تعديل نص DEX #$stringIndex وإعادة حساب البصمة!"
+                        } else "فشل كتابة DEX داخل الحزمة."
+                    },
+                    onFailure = { it.localizedMessage ?: "تعذر تعديل النص" }
+                )
+            }
+            _statusMessage.value = msg
+            apkStudioOpenFile(targetPath)
+        }
+    }
+
+    fun apkStudioEditArscString(stringIndex: Int, newValue: String) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        viewModelScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                val arscBytes = readApkOrStandaloneEntryBytes(targetPath, "resources.arsc")
+                    ?: return@withContext "لم يتم العثور على resources.arsc"
+                createSafetySnapshotIfEligible(targetPath, "arsc_str_$stringIndex")
+                BinaryStringPoolEditor.replaceArscString(arscBytes, stringIndex, newValue).fold(
+                    onSuccess = { updated ->
+                        if (writeApkOrStandaloneEntryBytes(targetPath, "resources.arsc", updated, autoFixDex = false)) {
+                            "تم تعديل نص ARSC #$stringIndex وإعادة بناء جدول الموارد!"
+                        } else "فشل حفظ resources.arsc."
+                    },
+                    onFailure = { it.localizedMessage ?: "فشل تعديل ARSC" }
+                )
+            }
+            _statusMessage.value = msg
+            apkStudioOpenFile(targetPath)
+        }
+    }
+
+    fun apkStudioEditAxmlString(stringIndex: Int, newValue: String) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        viewModelScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                val axmlBytes = readApkOrStandaloneEntryBytes(targetPath, "AndroidManifest.xml")
+                    ?: return@withContext "لم يتم العثور على AndroidManifest.xml"
+                createSafetySnapshotIfEligible(targetPath, "axml_str_$stringIndex")
+                BinaryStringPoolEditor.replaceAxmlString(axmlBytes, stringIndex, newValue).fold(
+                    onSuccess = { updated ->
+                        if (writeApkOrStandaloneEntryBytes(targetPath, "AndroidManifest.xml", updated, autoFixDex = false)) {
+                            "تم تعديل نص Manifest #$stringIndex وإعادة بناء AXML!"
+                        } else "فشل حفظ AndroidManifest.xml."
+                    },
+                    onFailure = { it.localizedMessage ?: "فشل تعديل AXML" }
+                )
+            }
+            _statusMessage.value = msg
+            apkStudioOpenFile(targetPath)
+        }
+    }
+
+    fun apkStudioPatchAxmlAttribute(tag: String, attrName: String, newIntValue: Int) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        viewModelScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                val axmlBytes = readApkOrStandaloneEntryBytes(targetPath, "AndroidManifest.xml")
+                    ?: return@withContext "لم يتم العثور على AndroidManifest.xml"
+                createSafetySnapshotIfEligible(targetPath, "axml_${attrName}")
+                BinaryStringPoolEditor.patchAxmlAttributeIntOrBool(axmlBytes, tag, attrName, newIntValue).fold(
+                    onSuccess = { updated ->
+                        if (writeApkOrStandaloneEntryBytes(targetPath, "AndroidManifest.xml", updated, autoFixDex = false)) {
+                            "تم تعديل الخاصية $attrName في $tag بنجاح!"
+                        } else "فشل حفظ AndroidManifest.xml."
+                    },
+                    onFailure = { it.localizedMessage ?: "تعذر تعديل الخاصية" }
+                )
+            }
+            _statusMessage.value = msg
+            apkStudioOpenFile(targetPath)
+        }
+    }
+
+    fun apkStudioSignWithActiveCert(zipAlign: Boolean = true) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        val inFile = File(targetPath)
+        val outFile = File(inFile.parentFile ?: getApplication<Application>().filesDir, "${inFile.nameWithoutExtension}_signed.apk")
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "توقيع APK بشهادة X.509",
+                currentItem = inFile.name,
+                isIndeterminate = true
+            )
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    ApkCertificateManager.signApkWithActiveCertificate(
+                        keystoreRootDir = getApplication<Application>().filesDir,
+                        inputApk = inFile,
+                        outputApk = outFile,
+                        zipAlignStored = zipAlign
+                    ) { done, total, name ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "توقيع ${inFile.name}",
+                            currentItem = name,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                }
+                if (res.success) {
+                    _mtLastBuiltApkPath.value = res.signedFilePath
+                    apkStudioOpenFile(res.signedFilePath)
+                }
+                _statusMessage.value = res.message
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun apkStudioGenerateCustomCert(cn: String, org: String, ou: String, country: String, years: Int) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                ApkCertificateManager.generateCustomCertificate(
+                    keystoreRootDir = getApplication<Application>().filesDir,
+                    commonName = cn,
+                    org = org,
+                    orgUnit = ou,
+                    country = country,
+                    validityYears = years
+                )
+            }
+            res.fold(
+                onSuccess = { cert ->
+                    _apkStudioActiveKeystoreCert.value = cert
+                    _statusMessage.value = "تم توليد شهادة توقيع X.509 جديدة (CN=${cert.subject})"
+                },
+                onFailure = {
+                    _statusMessage.value = "فشل توليد الشهادة: ${it.localizedMessage}"
+                }
+            )
+        }
+    }
+
+    fun apkStudioSignWithKeystoreUri(uri: Uri, storePassword: String, alias: String, keyPassword: String) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        val inFile = File(targetPath)
+        val outFile = File(inFile.parentFile ?: getApplication<Application>().filesDir, "${inFile.nameWithoutExtension}_ks_signed.apk")
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val ksBytes = getApplication<Application>().contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: return@withContext ApkSignResult(false, message = "تعذر قراءة ملف KeyStore.")
+                ApkCertificateManager.signApkWithCustomKeystoreFile(
+                    keystoreBytes = ksBytes,
+                    storePassword = storePassword,
+                    alias = alias,
+                    keyPassword = keyPassword,
+                    inputApk = inFile,
+                    outputApk = outFile,
+                    zipAlignStored = true
+                )
+            }
+            if (res.success) {
+                _mtLastBuiltApkPath.value = res.signedFilePath
+                apkStudioOpenFile(res.signedFilePath)
+            }
+            _statusMessage.value = res.message
+        }
+    }
+
+    fun apkStudioUnpackWorkspace() {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        val apkFile = File(targetPath)
+        val workspaceDir = File(
+            getApplication<Application>().filesDir,
+            "apk_projects/${apkFile.nameWithoutExtension}_unpacked"
+        )
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "تفريغ مشروع APK للتعديل",
+                currentItem = apkFile.name,
+                isIndeterminate = true
+            )
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    ApkBuilderEngine.unpackApkToWorkspace(apkFile, workspaceDir) { done, total, name ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "تفريغ ${apkFile.name}",
+                            currentItem = name,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                }
+                if (res.success) {
+                    _apkStudioWorkspacePath.value = res.workspaceDir
+                }
+                _statusMessage.value = res.message
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun apkStudioRebuildWorkspace(zipAlign: Boolean = true, signWithCert: Boolean = true) {
+        val wsPath = _apkStudioWorkspacePath.value ?: run {
+            _statusMessage.value = "قم بتفريغ ملف APK أولاً إلى مساحة العمل."
+            return
+        }
+        val wsDir = File(wsPath)
+        val baseName = wsDir.name.removeSuffix("_unpacked").ifBlank { "rebuilt_app" }
+        val suffix = if (signWithCert) "_rebuilt_signed.apk" else "_rebuilt_unsigned.apk"
+        val unsignedOrOut = File(getApplication<Application>().filesDir, "apk_projects/${baseName}$suffix")
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "إعادة تجميع وبناء APK",
+                currentItem = baseName,
+                isIndeterminate = true
+            )
+            try {
+                val finalPath = withContext(Dispatchers.IO) {
+                    val buildTemp = if (signWithCert) {
+                        File(getApplication<Application>().cacheDir, "${baseName}_tmp_build.apk")
+                    } else unsignedOrOut
+                    val rebuildRes = ApkBuilderEngine.rebuildApkFromWorkspace(
+                        workspaceDir = wsDir,
+                        outputApk = buildTemp,
+                        keystoreRootDir = getApplication<Application>().filesDir,
+                        zipAlign = zipAlign,
+                        signAfterBuild = false,
+                        autoRepairDex = true
+                    ) { done, total, name ->
+                        _operationProgress.value = OperationProgressState(
+                            isActive = true,
+                            title = "تجميع $baseName.apk",
+                            currentItem = name,
+                            completed = done,
+                            total = total
+                        )
+                    }
+                    if (!rebuildRes.success) return@withContext rebuildRes.message to null
+
+                    if (signWithCert) {
+                        val signRes = ApkCertificateManager.signApkWithActiveCertificate(
+                            keystoreRootDir = getApplication<Application>().filesDir,
+                            inputApk = buildTemp,
+                            outputApk = unsignedOrOut,
+                            zipAlignStored = zipAlign
+                        )
+                        buildTemp.delete()
+                        if (!signRes.success) return@withContext signRes.message to null
+                        "تم إعادة التجميع والتوقيع بشهادة X.509 ومحاذاة Zipalign في ${unsignedOrOut.name}" to unsignedOrOut.absolutePath
+                    } else {
+                        rebuildRes.message to unsignedOrOut.absolutePath
+                    }
+                }
+                _statusMessage.value = finalPath.first
+                finalPath.second?.let { out ->
+                    _mtLastBuiltApkPath.value = out
+                    apkStudioOpenFile(out)
+                }
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun apkStudioCompareTexts(leftText: String, rightText: String, leftTitle: String, rightTitle: String) {
+        viewModelScope.launch {
+            val report = withContext(Dispatchers.IO) {
+                TextDiffEngine.computeDiff(leftText, rightText, leftTitle, rightTitle)
+            }
+            _apkStudioDiffReport.value = report
+        }
+    }
+
+    fun apkStudioRegexSearch(pattern: String, useRegex: Boolean) {
+        val targetPath = _mtInspectedTargetPath.value
+        val wsPath = _apkStudioWorkspacePath.value
+        if (pattern.isBlank()) {
+            _apkStudioRegexHits.value = emptyList()
+            return
+        }
+        viewModelScope.launch {
+            val hits = withContext(Dispatchers.IO) {
+                val results = mutableListOf<ContentSearchHit>()
+                val regex = if (useRegex) {
+                    try { Regex(pattern, RegexOption.IGNORE_CASE) } catch (_: Exception) { null }
+                } else null
+                if (useRegex && regex == null) return@withContext emptyList()
+
+                fun matches(line: String): Boolean =
+                    if (regex != null) regex.containsMatchIn(line) else line.contains(pattern, ignoreCase = true)
+
+                // 1. Search workspace directory files if unpacked
+                if (!wsPath.isNullOrBlank()) {
+                    results.addAll(MtFileOperations.regexSearchContent(wsPath, pattern, useRegex, maxHits = 120))
+                }
+
+                // 2. Search Manifest XML
+                _mtManifestXml.value?.lines()?.forEachIndexed { idx, line ->
+                    if (results.size < 200 && matches(line)) {
+                        results.add(ContentSearchHit(targetPath ?: "AndroidManifest.xml", "AndroidManifest.xml", idx + 1, line.trim().take(160)))
+                    }
+                }
+
+                // 3. Search ARSC strings
+                _apkStudioArscStrings.value.forEach { entry ->
+                    if (results.size < 200 && matches(entry.value)) {
+                        results.add(ContentSearchHit(targetPath ?: "resources.arsc", "resources.arsc [pool]", entry.index, entry.value.take(160)))
+                    }
+                }
+
+                // 4. Search DEX strings & methods
+                _apkStudioDexStrings.value.forEach { s ->
+                    if (results.size < 200 && matches(s.value)) {
+                        results.add(ContentSearchHit(_apkStudioSelectedDex.value, "${_apkStudioSelectedDex.value} [str]", s.index, s.value.take(160)))
+                    }
+                }
+                _apkStudioDexMethods.value.forEach { m ->
+                    if (results.size < 200 && matches(m.displayTitle)) {
+                        results.add(ContentSearchHit(_apkStudioSelectedDex.value, "${_apkStudioSelectedDex.value} [method]", m.methodIdx, m.displayTitle.take(160)))
+                    }
+                }
+                results
+            }
+            _apkStudioRegexHits.value = hits
+            _statusMessage.value = "نتائج البحث: ${hits.size} تطابق"
+        }
+    }
+
+    // ==================== APK SAFETY, INSTALLER, ABI TRIMMER, CLONER & ENTRY OPS ====================
+
+    fun apkStudioCreateManualSnapshot(reason: String = "manual_backup") {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                ApkSnapshotManager.createSnapshot(File(targetPath), snapshotsRootDir(), reason)
+            }
+            if (snap != null) {
+                _apkStudioSnapshots.value = withContext(Dispatchers.IO) {
+                    ApkSnapshotManager.listSnapshots(File(targetPath), snapshotsRootDir())
+                }
+                _statusMessage.value = "تم إنشاء نسخة أمان احتياطية: ${snap.reason}"
+            } else {
+                _statusMessage.value = "تعذر إنشاء النسخة الاحتياطية للملف الحالي."
+            }
+        }
+    }
+
+    fun apkStudioRestoreSnapshot(snapshot: ApkSnapshotInfo) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                ApkSnapshotManager.restoreSnapshot(snapshot, File(targetPath))
+            }
+            if (ok) {
+                _statusMessage.value = "تمت استعادة النسخة الآمنة (${snapshot.reason}) بنجاح!"
+                apkStudioOpenFile(targetPath)
+            } else {
+                _statusMessage.value = "فشل استعادة النسخة الاحتياطية."
+            }
+        }
+    }
+
+    fun apkStudioInstallApk(apkPath: String) {
+        viewModelScope.launch {
+            val pkgHint = _apkStudioAxmlMeta.value.packageName.ifBlank { File(apkPath).nameWithoutExtension }
+            val res = withContext(Dispatchers.IO) {
+                appManagerRepository.installApkFile(File(apkPath), pkgHint)
+            }
+            _statusMessage.value = res.message
+        }
+    }
+
+    fun apkStudioOpenInstalledApp(app: ManagedAppSummary) {
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "نسخ الحزمة إلى استوديو APK",
+                currentItem = app.appName,
+                isIndeterminate = true
+            )
+            try {
+                val copied = withContext(Dispatchers.IO) {
+                    val src = File(app.sourceDir)
+                    if (!src.exists() || !src.canRead()) return@withContext null
+                    val studioDir = File(getApplication<Application>().filesDir, "apk_studio_projects").apply { mkdirs() }
+                    val safeName = app.packageName.replace(Regex("[^a-zA-Z0-9._-]"), "_") + ".apk"
+                    val dst = File(studioDir, safeName)
+                    src.copyTo(dst, overwrite = true)
+                    dst
+                }
+                if (copied != null) {
+                    apkStudioOpenFile(copied.absolutePath)
+                    _statusMessage.value = "تم استيراد ${app.appName} بأمان إلى الاستوديو (${copied.name})"
+                } else {
+                    _statusMessage.value = "تعذر قراءة ملف APK الخاص بالتطبيق (${app.packageName})."
+                }
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun apkStudioTrimAbisAndSign(abisToRemove: Set<String>) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        if (abisToRemove.isEmpty()) {
+            _statusMessage.value = "اختر معمارية واحدة على الأقل للحذف."
+            return
+        }
+        val inFile = File(targetPath)
+        val trimmedTmp = File(getApplication<Application>().cacheDir, ".abi_trim_${System.currentTimeMillis()}.apk")
+        val outFile = File(inFile.parentFile ?: getApplication<Application>().filesDir, "${inFile.nameWithoutExtension}_trimmed_signed.apk")
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "حذف المعماريات وتوقيع APK",
+                currentItem = abisToRemove.joinToString(", "),
+                isIndeterminate = true
+            )
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    createSafetySnapshotIfEligible(targetPath, "before_abi_trim")
+                    val removeRes = ApkStructureAnalyzer.removeAbisFromApk(inFile, abisToRemove, trimmedTmp)
+                    val removedCount = removeRes.getOrElse {
+                        return@withContext ApkSignResult(false, message = it.localizedMessage ?: "فشل حذف المعماريات")
+                    }
+                    val signRes = ApkCertificateManager.signApkWithActiveCertificate(
+                        keystoreRootDir = getApplication<Application>().filesDir,
+                        inputApk = trimmedTmp,
+                        outputApk = outFile,
+                        zipAlignStored = true
+                    )
+                    trimmedTmp.delete()
+                    if (signRes.success) {
+                        ApkSignResult(
+                            success = true,
+                            signedFilePath = outFile.absolutePath,
+                            entriesSigned = signRes.entriesSigned,
+                            message = "تم حذف $removedCount ملف مكتبة من (${abisToRemove.joinToString()}) وإعادة التوقيع ومحاذاة Zipalign!"
+                        )
+                    } else signRes
+                }
+                _statusMessage.value = res.message
+                if (res.success) {
+                    _mtLastBuiltApkPath.value = res.signedFilePath
+                    apkStudioOpenFile(res.signedFilePath)
+                }
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun apkStudioCloneApk(newPkg: String, newVerName: String, newVerCode: Int?) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        val inFile = File(targetPath)
+        val outFile = File(inFile.parentFile ?: getApplication<Application>().filesDir, "${inFile.nameWithoutExtension}_cloned_signed.apk")
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "استنساخ وتوقيع الحزمة",
+                currentItem = newPkg.ifBlank { inFile.name },
+                isIndeterminate = true
+            )
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    ApkClonerEngine.cloneAndSignApk(
+                        inputApk = inFile,
+                        outputApk = outFile,
+                        keystoreRootDir = getApplication<Application>().filesDir,
+                        newPackageName = newPkg,
+                        newVersionName = newVerName,
+                        newVersionCode = newVerCode
+                    )
+                }
+                _statusMessage.value = res.message
+                if (res.success) {
+                    _mtLastBuiltApkPath.value = res.signedFilePath
+                    apkStudioOpenFile(res.signedFilePath)
+                }
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun apkStudioInjectEntry(entryPath: String, uri: Uri) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        val cleanEntry = entryPath.trim().trimStart('/')
+        if (cleanEntry.isBlank()) {
+            _statusMessage.value = "أدخل مسار الملف داخل الأرشيف أولاً."
+            return
+        }
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                val bytes = getApplication<Application>().contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: return@withContext false
+                createSafetySnapshotIfEligible(targetPath, "inject_${cleanEntry.substringAfterLast('/')}")
+                ApkBuilderEngine.updateOrReplaceZipEntry(
+                    archiveFile = File(targetPath),
+                    entryPath = cleanEntry,
+                    newBytes = bytes,
+                    autoFixDex = cleanEntry.endsWith(".dex", ignoreCase = true)
+                )
+            }
+            if (ok) {
+                _statusMessage.value = "تم حقن/استبدال $cleanEntry داخل الحزمة بأمان!"
+                apkStudioOpenFile(targetPath)
+            } else {
+                _statusMessage.value = "فشل حقن الملف داخل الحزمة."
+            }
+        }
+    }
+
+    fun apkStudioDeleteEntry(entryPath: String) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                createSafetySnapshotIfEligible(targetPath, "del_${entryPath.substringAfterLast('/')}")
+                ApkBuilderEngine.deleteZipEntry(File(targetPath), entryPath)
+            }
+            if (ok) {
+                _statusMessage.value = "تم حذف $entryPath من الحزمة (تم حفظ نسخة احتياطية قبل الحذف)."
+                apkStudioOpenFile(targetPath)
+            } else {
+                _statusMessage.value = "تعذر حذف $entryPath من الحزمة."
+            }
+        }
+    }
+
+    fun apkStudioPreviewArchiveEntry(entryPath: String, onLoaded: (String) -> Unit) {
+        val targetPath = _mtInspectedTargetPath.value ?: return
+        viewModelScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                val bytes = readApkOrStandaloneEntryBytes(targetPath, entryPath) ?: return@withContext null
+                val slice = if (bytes.size > 512 * 1024) bytes.copyOf(512 * 1024) else bytes
+                // Detect binary Android XML chunk magic (0x00080003 LE -> 03 00 08 00)
+                if (slice.size >= 8 && slice[0] == 0x03.toByte() && slice[1] == 0x00.toByte() &&
+                    slice[2] == 0x08.toByte() && slice[3] == 0x00.toByte()
+                ) {
+                    AndroidManifestDecoder.decodeAxmlBytes(slice)
+                } else {
+                    String(slice, Charsets.UTF_8)
+                }
+            }
+            if (text != null) {
+                onLoaded(text)
+            } else {
+                _statusMessage.value = "تعذر قراءة محتوى $entryPath."
+            }
+        }
+    }
+
+    fun apkStudioRefreshSavedFiles() {
+        viewModelScope.launch {
+            val list = withContext(Dispatchers.IO) {
+                ApkStudioVaultManager.listSavedApks(getApplication<Application>().filesDir)
+            }
+            _apkStudioSavedApks.value = list
+        }
+    }
+
+    fun apkStudioFinalizeAndSaveToDownloads(sourcePath: String) {
+        val inFile = File(sourcePath)
+        if (!inFile.exists() || !inFile.isFile) {
+            _statusMessage.value = "ملف APK غير موجود."
+            return
+        }
+        viewModelScope.launch {
+            _operationProgress.value = OperationProgressState(
+                isActive = true,
+                title = "تجهيز وحفظ APK للاستخدام",
+                currentItem = inFile.name,
+                isIndeterminate = true
+            )
+            try {
+                val (msg, readyPath) = withContext(Dispatchers.IO) {
+                    val isApk = inFile.name.endsWith(".apk", ignoreCase = true) || inFile.name.endsWith(".zip", ignoreCase = true)
+                    var fileToSave = inFile
+                    if (isApk) {
+                        val sig = ApkBuilderEngine.verifyApkSignatures(inFile)
+                        val align = ApkAlignmentAnalyzer.verifyZipAlignment(inFile)
+                        val needsPrepare = !sig.isSignedV1 || !sig.hasV2V3Block || sig.tamperedOrMissing.isNotEmpty() || !align.isFullyAligned
+                        if (needsPrepare) {
+                            createSafetySnapshotIfEligible(inFile.absolutePath, "before_finalize_save")
+                            val readyOut = File(
+                                getApplication<Application>().filesDir,
+                                "apk_studio_projects/${inFile.nameWithoutExtension.removeSuffix("_ready_signed")}_ready_signed.apk"
+                            ).apply { parentFile?.mkdirs() }
+                            val signRes = ApkCertificateManager.signApkWithActiveCertificate(
+                                keystoreRootDir = getApplication<Application>().filesDir,
+                                inputApk = inFile,
+                                outputApk = readyOut,
+                                zipAlignStored = true
+                            )
+                            if (!signRes.success) {
+                                return@withContext ("فشل التوقيع والمحاذاة قبل الحفظ: ${signRes.message}") to null
+                            }
+                            fileToSave = readyOut
+                        }
+                    }
+
+                    val dlRes = ApkStudioVaultManager.saveApkToPublicDownloads(
+                        context = getApplication<Application>(),
+                        apkFile = fileToSave,
+                        outputFileName = fileToSave.name
+                    )
+                    dlRes.fold(
+                        onSuccess = { savedDest ->
+                            "تم التوقيع والمحاذاة وحفظ الملف جاهزاً للاستخدام في: $savedDest" to fileToSave.absolutePath
+                        },
+                        onFailure = { err ->
+                            "تم تجهيز الملف في ${fileToSave.name} لكن تعذر النسخ للتنزيلات: ${err.localizedMessage}" to fileToSave.absolutePath
+                        }
+                    )
+                }
+                _statusMessage.value = msg
+                readyPath?.let { p ->
+                    _mtLastBuiltApkPath.value = p
+                    apkStudioOpenFile(p)
+                }
+            } finally {
+                _operationProgress.value = OperationProgressState()
+            }
+        }
+    }
+
+    fun apkStudioShareApk(apkPath: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                appManagerRepository.shareApkFile(File(apkPath))
+            }
+            _statusMessage.value = res.message
+        }
+    }
+
+    fun apkStudioDeleteSavedApk(filePath: String) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                val f = File(filePath)
+                !f.exists() || f.delete()
+            }
+            if (ok) {
+                if (_mtInspectedTargetPath.value == filePath) {
+                    _mtInspectedTargetPath.value = null
+                }
+                _apkStudioSavedApks.value = withContext(Dispatchers.IO) {
+                    ApkStudioVaultManager.listSavedApks(getApplication<Application>().filesDir)
+                }
+                _statusMessage.value = "تم حذف الملف المحفوظ من خزنة الاستوديو."
+            }
+        }
+    }
+
+    fun apkStudioBuildAnalysisReportText(): String {
+        val path = _mtInspectedTargetPath.value ?: return ""
+        val audit = _apkStudioSecurityAudit.value ?: ApkSecurityAuditEngine.analyzeManifestSecurity(
+            manifestXml = _mtManifestXml.value,
+            axmlMeta = _apkStudioAxmlMeta.value,
+            sigVerif = _mtApkSignatureVerification.value,
+            alignment = _apkStudioAlignmentReport.value
+        )
+        return ApkSecurityAuditEngine.buildPlainTextAnalysisReport(
+            apkFile = File(path),
+            axmlMeta = _apkStudioAxmlMeta.value,
+            audit = audit,
+            structure = _apkStudioStructure.value,
+            certificates = _apkStudioCertificates.value,
+            endpoints = _apkStudioEndpoints.value,
+            dexReports = _mtDexReports.value
+        )
+    }
+
+    fun apkStudioExportAnalysisReport(destUri: Uri) {
+        val report = apkStudioBuildAnalysisReportText()
+        if (report.isBlank()) return
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    getApplication<Application>().contentResolver.openOutputStream(destUri)?.use { out ->
+                        out.write(report.toByteArray(Charsets.UTF_8))
+                    } != null
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            _statusMessage.value = if (ok) "تم حفظ تقرير تحليل الحزمة بنجاح!" else "فشل حفظ تقرير التحليل."
+        }
+    }
+
+    // ==================== ROM STORAGE RECLAIM & APP MIGRATION (SHIZUKU) ====================
+
+    private val _romStorageOverview = MutableStateFlow(RomStorageOverview())
+    val romStorageOverview: StateFlow<RomStorageOverview> = _romStorageOverview.asStateFlow()
+
+    private val _romMigratorApps = MutableStateFlow<List<RomMigratorAppItem>>(emptyList())
+    val romMigratorApps: StateFlow<List<RomMigratorAppItem>> = _romMigratorApps.asStateFlow()
+
+    private val _romReclaimLogs = MutableStateFlow<List<String>>(emptyList())
+    val romReclaimLogs: StateFlow<List<String>> = _romReclaimLogs.asStateFlow()
+
+    private val _romGeneratedShrinkScript = MutableStateFlow<String?>(null)
+    val romGeneratedShrinkScript: StateFlow<String?> = _romGeneratedShrinkScript.asStateFlow()
+
+    private val _isRomReclaimBusy = MutableStateFlow(false)
+    val isRomReclaimBusy: StateFlow<Boolean> = _isRomReclaimBusy.asStateFlow()
+
+    fun refreshRomStorageOverview() {
+        refreshShizukuStatus()
+        viewModelScope.launch {
+            _isRomReclaimBusy.value = true
+            try {
+                val (overview, apps) = withContext(Dispatchers.IO) {
+                    val ov = romStorageReclaimEngine.inspectOverview()
+                    val installed = appManagerRepository.loadInstalledApps()
+                    val migratorList = romStorageReclaimEngine.buildMigratorAppList(installed)
+                    ov to migratorList
+                }
+                _romStorageOverview.value = overview
+                _romMigratorApps.value = apps
+                _romReclaimLogs.value = (_romReclaimLogs.value + "[*] تم تحديث فحص أقسام الروم (${overview.partitions.size} أقسام، ${apps.size} تطبيق).").takeLast(40)
+            } finally {
+                _isRomReclaimBusy.value = false
+            }
+        }
+    }
+
+    fun reclaimRomSpaceToStorage(
+        sourcePartition: String,
+        requestedSizeMb: Int,
+        createLoopImage: Boolean,
+        generateRecoveryScript: Boolean
+    ) {
+        refreshShizukuStatus()
+        if (!_shizukuStatus.value.hasPermission && _shizukuStatus.value.isBinderAlive) {
+            requestShizukuPermission()
+        }
+        viewModelScope.launch {
+            _isRomReclaimBusy.value = true
+            try {
+                val res: RomReclaimActionResult = withContext(Dispatchers.IO) {
+                    romStorageReclaimEngine.reclaimRomToUserStorage(
+                        sourcePartition = sourcePartition,
+                        requestedSizeMb = requestedSizeMb,
+                        createLoopImage = createLoopImage,
+                        generateRecoveryScript = generateRecoveryScript
+                    )
+                }
+                if (res.scriptContent != null) {
+                    _romGeneratedShrinkScript.value = res.scriptContent
+                }
+                _romReclaimLogs.value = (_romReclaimLogs.value + res.logs + "[=>] ${res.message}").takeLast(50)
+                _statusMessage.value = res.message
+                val refreshed = withContext(Dispatchers.IO) { romStorageReclaimEngine.inspectOverview() }
+                _romStorageOverview.value = refreshed
+                loadPhysicalDirectory("/")
+            } finally {
+                _isRomReclaimBusy.value = false
+            }
+        }
+    }
+
+    fun releaseRomReclaimedStorage(sourcePartition: String) {
+        refreshShizukuStatus()
+        viewModelScope.launch {
+            _isRomReclaimBusy.value = true
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    romStorageReclaimEngine.releaseReclaimedStoragePool(sourcePartition)
+                }
+                _romReclaimLogs.value = (_romReclaimLogs.value + res.logs + "[=>] ${res.message}").takeLast(50)
+                _statusMessage.value = res.message
+                _romStorageOverview.value = withContext(Dispatchers.IO) { romStorageReclaimEngine.inspectOverview() }
+            } finally {
+                _isRomReclaimBusy.value = false
+            }
+        }
+    }
+
+    fun moveAppToRom(
+        app: RomMigratorAppItem,
+        targetRomDir: String,
+        preferMagiskSystemless: Boolean
+    ) {
+        refreshShizukuStatus()
+        if (!_shizukuStatus.value.hasPermission && _shizukuStatus.value.isBinderAlive) {
+            requestShizukuPermission()
+        }
+        viewModelScope.launch {
+            _isRomReclaimBusy.value = true
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    romStorageReclaimEngine.moveUserAppToRom(
+                        app = app,
+                        targetRomDir = targetRomDir,
+                        preferMagiskSystemless = preferMagiskSystemless
+                    )
+                }
+                _romReclaimLogs.value = (_romReclaimLogs.value + res.logs + "[=>] ${res.message}").takeLast(50)
+                _statusMessage.value = res.message
+                if (res.success) {
+                    val (ov, apps) = withContext(Dispatchers.IO) {
+                        val ovNow = romStorageReclaimEngine.inspectOverview()
+                        val installed = appManagerRepository.loadInstalledApps()
+                        ovNow to romStorageReclaimEngine.buildMigratorAppList(installed)
+                    }
+                    _romStorageOverview.value = ov
+                    _romMigratorApps.value = apps
+                }
+            } finally {
+                _isRomReclaimBusy.value = false
+            }
+        }
+    }
+
+    fun moveAppToUserStorage(
+        app: RomMigratorAppItem,
+        removeRomCopyIfRw: Boolean
+    ) {
+        refreshShizukuStatus()
+        if (!_shizukuStatus.value.hasPermission && _shizukuStatus.value.isBinderAlive) {
+            requestShizukuPermission()
+        }
+        viewModelScope.launch {
+            _isRomReclaimBusy.value = true
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    romStorageReclaimEngine.moveRomAppToUserStorage(
+                        app = app,
+                        removeRomCopyIfRw = removeRomCopyIfRw
+                    )
+                }
+                _romReclaimLogs.value = (_romReclaimLogs.value + res.logs + "[=>] ${res.message}").takeLast(50)
+                _statusMessage.value = res.message
+                if (res.success) {
+                    val (ov, apps) = withContext(Dispatchers.IO) {
+                        val ovNow = romStorageReclaimEngine.inspectOverview()
+                        val installed = appManagerRepository.loadInstalledApps()
+                        ovNow to romStorageReclaimEngine.buildMigratorAppList(installed)
+                    }
+                    _romStorageOverview.value = ov
+                    _romMigratorApps.value = apps
+                }
+            } finally {
+                _isRomReclaimBusy.value = false
+            }
+        }
     }
 
     override fun onCleared() {

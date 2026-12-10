@@ -490,12 +490,19 @@ fun LaunchRootScreen(
 
                     PackageImportCard(
                         title = "KernelSU v3.3.1 (32680)",
-                        subtitle = "حزمة الكيرنال الرسمية المطلوبة لتشغيل صلاحيات الروت على مستوى النواة.",
+                        subtitle = if (isRtl) {
+                            "حزمة الكيرنال الرسمية (GKI 2.0 / 5.10+) لتشغيل صلاحيات الروت على مستوى النواة."
+                        } else {
+                            "Official KernelSU v3.3.1 manager package (GKI 2.0 / 5.10+)."
+                        },
                         fileName = RomViewModel.KERNELSU_APK_NAME,
-                        badge = "Kernel APK",
+                        badge = "GKI APK",
                         isDownloading = isDownloading && downloadTarget == RomViewModel.KERNELSU_APK_NAME,
                         installTestTag = "install_kernelsu_direct_button",
                         openLinkTestTag = "open_kernelsu_link_button",
+                        isSelectedAsActive = activeCustomKernel == null,
+                        setActiveTestTag = "set_kernelsu_331_active_button",
+                        onSetActiveClick = { viewModel.selectLaunchKernel(null) },
                         onInstallClick = {
                             viewModel.downloadAndInstallApk(
                                 url = RomViewModel.KERNELSU_APK_URL,
@@ -504,6 +511,267 @@ fun LaunchRootScreen(
                         },
                         onOpenLinkClick = { openExternalUrl(RomViewModel.KERNELSU_APK_URL) }
                     )
+
+                    PackageImportCard(
+                        title = "Samsung 5.4.286 (KernelSU v0.9.5)",
+                        subtitle = if (isRtl) {
+                            "الإصدار الرسمي الداعم لنواة سامسونج 5.4.286 (Non-GKI / GKI 1.0) مع صلاحيات الروت على مستوى النواة."
+                        } else {
+                            "Official KernelSU Non-GKI v0.9.5 manager for Samsung Linux 5.4.286 kernels."
+                        },
+                        fileName = RomViewModel.SAMSUNG_54286_KSU_APK_NAME,
+                        badge = "5.4.286 Non-GKI",
+                        isDownloading = isDownloading && downloadTarget == RomViewModel.SAMSUNG_54286_KSU_APK_NAME,
+                        installTestTag = "install_samsung_54286_ksu_button",
+                        openLinkTestTag = "open_samsung_54286_ksu_link_button",
+                        isSelectedAsActive = activeCustomKernel?.id == "preset_samsung_54286_ksu_095",
+                        setActiveTestTag = "set_samsung_54286_active_button",
+                        onSetActiveClick = { viewModel.selectSamsung54286NonGkiKernel() },
+                        onInstallClick = {
+                            viewModel.downloadAndInstallApk(
+                                url = RomViewModel.SAMSUNG_54286_KSU_APK_URL,
+                                fileName = RomViewModel.SAMSUNG_54286_KSU_APK_NAME
+                            )
+                        },
+                        onOpenLinkClick = { openExternalUrl(RomViewModel.SAMSUNG_54286_KSU_APK_URL) }
+                    )
+
+                    PackageImportCard(
+                        title = "KernelSU-Next (Samsung 5.4 + SuSFS)",
+                        subtitle = if (isRtl) {
+                            "فرع KernelSU-Next الرسمي الداعم لنواة 4.4 – 5.4 (Non-GKI) وإخفاء الروت SuSFS لأجهزة سامسونج."
+                        } else {
+                            "KernelSU-Next manager with Non-GKI 5.4.x and SuSFS root-hiding support."
+                        },
+                        fileName = "KernelSU-Next/releases/latest (.apk)",
+                        badge = "5.4 + SuSFS",
+                        isDownloading = isDownloading && downloadTarget == "KernelSU-Next",
+                        installTestTag = "install_kernelsu_next_button",
+                        openLinkTestTag = "open_kernelsu_next_link_button",
+                        onInstallClick = {
+                            viewModel.downloadAndInstallLatestGitHubApk(
+                                releasesApiUrl = RomViewModel.KERNELSUNEXT_LATEST_API_URL,
+                                fallbackBrowserUrl = RomViewModel.KERNELSUNEXT_RELEASES_URL,
+                                targetLabel = "KernelSU-Next"
+                            )
+                        },
+                        onOpenLinkClick = { openExternalUrl(RomViewModel.KERNELSUNEXT_RELEASES_URL) }
+                    )
+
+                    // Samsung 5.4.286 Per-Model Boot/AnyKernel3 Notice & Repository Card
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("samsung_54286_device_kernel_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    color = Color(0xFFF59E0B).copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Non-GKI Per-Model",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFFFBBF24),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                                Text(
+                                    text = if (isRtl) {
+                                        "حزم بوت سامسونج 5.4.286 (حسب الموديل)"
+                                    } else {
+                                        "Samsung 5.4.286 Boot / AnyKernel3 Builds"
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+
+                            Text(
+                                text = if (isRtl) {
+                                    "نواة لينوكس 5.4.286 على سامسونج هي نواة Non-GKI، لذا يختلف ملف boot.img أو AnyKernel3.zip أو .tar حسب موديل جهازك (مثل Exynos 2100 / A52s / A23 / S20 FE). تصفح مستودع Samsung_KernelSU_SUSFS أو استورد ملف موديلك مباشرة."
+                                } else {
+                                    "Linux 5.4.286 on Samsung is Non-GKI, so boot.img / AnyKernel3.zip / Odin .tar builds are device-specific (e.g. Exynos 2100, A52s, A23, S20 FE). Browse Samsung_KernelSU_SUSFS or import your device's file."
+                                },
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = if (isRtl) TextAlign.End else TextAlign.Start,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { openExternalUrl(RomViewModel.SAMSUNG_KERNELSU_SUSFS_RELEASES_URL) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("open_samsung_susfs_repo_button")
+                                ) {
+                                    Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isRtl) "مستودع سامسونج" else "Samsung Builds",
+                                        fontSize = 11.sp,
+                                        maxLines = 1
+                                    )
+                                }
+
+                                Button(
+                                    onClick = { importKernelLauncher.launch(arrayOf("*/*")) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1.2f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("import_samsung_54286_file_button")
+                                ) {
+                                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isRtl) "استيراد ملف 5.4.286" else "Import 5.4.286 File",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    PackageImportCard(
+                        title = "itel A70 (A665L) • Magisk Root",
+                        subtitle = if (isRtl) {
+                            "جهاز itel A70 (معالج Unisoc T603 ونواة 5.4.286 Non-GKI) لا يملك مصدر كيرنال مفتوح لـ KernelSU؛ الطريقة المعتمدة للروت هي ترقيع ملف boot.img المستخرج من روم A665L عبر Magisk الرسمي."
+                        } else {
+                            "itel A70 (A665L, Unisoc T603, Linux 5.4.286 Non-GKI) has no public KernelSU source tree; root by patching stock A665L boot.img with official Magisk."
+                        },
+                        fileName = "topjohnwu/Magisk/releases/latest (.apk)",
+                        badge = "A665L • 5.4.286",
+                        isDownloading = isDownloading && downloadTarget == "Magisk (itel A70)",
+                        installTestTag = "install_itel_a70_magisk_button",
+                        openLinkTestTag = "open_itel_a70_magisk_link_button",
+                        onInstallClick = {
+                            viewModel.downloadAndInstallLatestGitHubApk(
+                                releasesApiUrl = RomViewModel.MAGISK_LATEST_API_URL,
+                                fallbackBrowserUrl = RomViewModel.MAGISK_RELEASES_URL,
+                                targetLabel = "Magisk (itel A70)"
+                            )
+                        },
+                        onOpenLinkClick = { openExternalUrl(RomViewModel.MAGISK_RELEASES_URL) }
+                    )
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("itel_a70_unisoc_tools_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    color = Color(0xFF10B981).copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Unisoc T603",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF34D399),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                                Text(
+                                    text = if (isRtl) {
+                                        "أدوات روت itel A70 (A665L)"
+                                    } else {
+                                        "itel A70 (A665L) Root Tools"
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+
+                            Text(
+                                text = if (isRtl) {
+                                    "1) افتح البوتلودر لأجهزة Unisoc (ثغرة CVE-2022-38694 أو fastboot).\n2) استخرج boot.img من حزمة .pac المطابقة لإصدار A665L ثم استورده هنا لفحصه وترقيعه وتفليشه."
+                                } else {
+                                    "1) Unlock the Unisoc bootloader (CVE-2022-38694 exploit / fastboot).\n2) Extract boot.img from your matching A665L .pac firmware and import it here to analyze, patch, and flash."
+                                },
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = if (isRtl) TextAlign.End else TextAlign.Start,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { openExternalUrl(RomViewModel.ITEL_A70_UNLOCK_REPO_URL) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("open_itel_a70_unlock_repo_button")
+                                ) {
+                                    Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isRtl) "فك بوتلودر Unisoc" else "Unisoc Unlock",
+                                        fontSize = 11.sp,
+                                        maxLines = 1
+                                    )
+                                }
+
+                                Button(
+                                    onClick = { importKernelLauncher.launch(arrayOf("*/*")) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1.2f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("import_itel_a70_boot_button")
+                                ) {
+                                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isRtl) "استيراد boot.img" else "Import boot.img",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     PackageImportCard(
                         title = "DFRoot v4.7 Launcher",
@@ -1046,13 +1314,19 @@ private fun PackageImportCard(
     isDownloading: Boolean,
     installTestTag: String,
     openLinkTestTag: String,
+    isSelectedAsActive: Boolean = false,
+    setActiveTestTag: String? = null,
+    onSetActiveClick: (() -> Unit)? = null,
     onInstallClick: () -> Unit,
     onOpenLinkClick: () -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
         shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(
+            1.dp,
+            if (isSelectedAsActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+        ),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -1098,6 +1372,33 @@ private fun PackageImportCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (onSetActiveClick != null) {
+                OutlinedButton(
+                    onClick = onSetActiveClick,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSelectedAsActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .then(if (setActiveTestTag != null) Modifier.testTag(setActiveTestTag) else Modifier)
+                ) {
+                    Icon(
+                        imageVector = if (isSelectedAsActive) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isSelectedAsActive) "محدد لـ Launch Root ✓" else "تعيين كـ كيرنال Launch Root",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)

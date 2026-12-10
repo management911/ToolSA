@@ -17,6 +17,11 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
+import com.example.ComponentShortcutActivity
+import com.example.R
 import rikka.shizuku.Shizuku
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -41,12 +46,27 @@ class AppManagerRepository(private val context: Context) {
     fun loadInstalledApps(): List<ManagedAppSummary> {
         val seenPackages = LinkedHashMap<String, PackageInfo>()
 
+        val fullQueryFlags: Long = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            var f = PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong() or
+                PackageManager.MATCH_DISABLED_COMPONENTS.toLong() or
+                PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS.toLong()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // Include static shared library packages (e.g., TrichromeLibrary / WebView dependencies)
+                f = f or 0x04000000L
+            }
+            f
+        } else {
+            @Suppress("DEPRECATION")
+            (PackageManager.GET_UNINSTALLED_PACKAGES or PackageManager.GET_DISABLED_COMPONENTS).toLong()
+        }
+
+        // 1. Query with full match flags (discovers system apps, disabled apps, and WebView)
         try {
             val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0L))
+                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(fullQueryFlags))
             } else {
                 @Suppress("DEPRECATION")
-                pm.getInstalledPackages(0)
+                pm.getInstalledPackages(fullQueryFlags.toInt())
             }
             for (pkg in installed) {
                 seenPackages[pkg.packageName] = pkg
@@ -54,7 +74,35 @@ class AppManagerRepository(private val context: Context) {
         } catch (_: Exception) {
         }
 
-        // Discover additional launcher apps via <queries> on Android 11+
+        // 2. Merge standard flags query as safety fallback on OEM ROMs
+        try {
+            val baseInstalled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getInstalledPackages(0)
+            }
+            for (pkg in baseInstalled) {
+                seenPackages.putIfAbsent(pkg.packageName, pkg)
+            }
+        } catch (_: Exception) {
+        }
+
+        // 3. Explicitly check known WebView & core Android system packages
+        val coreSystemCandidates = listOf(
+            "com.google.android.webview",
+            "com.android.webview",
+            "com.google.android.trichromelibrary",
+            "com.android.chrome",
+            "com.android.systemui"
+        )
+        for (pkgName in coreSystemCandidates) {
+            if (!seenPackages.containsKey(pkgName)) {
+                getPackageInfoCompat(pkgName, fullQueryFlags.toInt())?.let { seenPackages[pkgName] = it }
+            }
+        }
+
+        // 4. Discover additional launcher apps via <queries>
         try {
             val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -66,13 +114,13 @@ class AppManagerRepository(private val context: Context) {
             for (ri in resolved) {
                 val pkgName = ri.activityInfo?.packageName ?: continue
                 if (!seenPackages.containsKey(pkgName)) {
-                    getPackageInfoCompat(pkgName, 0)?.let { seenPackages[pkgName] = it }
+                    getPackageInfoCompat(pkgName, fullQueryFlags.toInt())?.let { seenPackages[pkgName] = it }
                 }
             }
         } catch (_: Exception) {
         }
 
-        // Also query via privileged shell (Shizuku/Root) if available so disabled/system apps appear
+        // 5. Also query via privileged shell (Shizuku/Root) if available
         try {
             val pmListRes = runPrivilegedShell("pm list packages -u", "")
             if (pmListRes.success && pmListRes.commandOutput.isNotBlank()) {
@@ -81,12 +129,7 @@ class AppManagerRepository(private val context: Context) {
                     if (trimmed.startsWith("package:")) {
                         val pkgName = trimmed.removePrefix("package:").trim()
                         if (pkgName.isNotEmpty() && !seenPackages.containsKey(pkgName)) {
-                            val pkgFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.MATCH_DISABLED_COMPONENTS
-                            } else {
-                                0
-                            }
-                            getPackageInfoCompat(pkgName, pkgFlags)?.let { seenPackages[pkgName] = it }
+                            getPackageInfoCompat(pkgName, fullQueryFlags.toInt())?.let { seenPackages[pkgName] = it }
                         }
                     }
                 }
@@ -95,7 +138,7 @@ class AppManagerRepository(private val context: Context) {
         }
 
         return seenPackages.values
-            .mapNotNull { toManagedAppSummary(it) }
+            .mapNotNull { pkg -> runCatching { toManagedAppSummary(pkg) }.getOrNull() }
             .sortedBy { it.appName.lowercase(Locale.US) }
     }
 
@@ -318,24 +361,143 @@ class AppManagerRepository(private val context: Context) {
         return !file.exists() || file.delete()
     }
 
-    fun shareBackupFile(entry: ApkBackupEntry): AppActionResult {
-        val file = File(entry.filePath)
-        if (!file.exists()) return AppActionResult(false, "ملف النسخة الاحتياطية غير موجود.")
+    fun shareApkFile(file: File, mimeType: String = "application/vnd.android.package-archive"): AppActionResult {
+        if (!file.exists() || !file.isFile) return AppActionResult(false, "ملف APK غير موجود.")
         return try {
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            val mime = if (entry.isSplitBundle) "application/zip" else "application/vnd.android.package-archive"
+            val shareTarget = if (file.absolutePath.startsWith(context.filesDir.absolutePath) ||
+                file.absolutePath.startsWith(context.cacheDir.absolutePath)
+            ) {
+                file
+            } else {
+                val staged = File(context.cacheDir, "share_${file.name}")
+                file.copyTo(staged, overwrite = true)
+                staged
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", shareTarget)
             val intent = Intent(Intent.ACTION_SEND).apply {
-                type = mime
+                type = mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            val chooser = Intent.createChooser(intent, "مشاركة ${entry.fileName}").apply {
+            val chooser = Intent.createChooser(intent, "مشاركة ${file.name}").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(chooser)
-            AppActionResult(true, "جاري مشاركة ${entry.fileName}")
+            AppActionResult(true, "جاري مشاركة ${file.name}")
         } catch (e: Exception) {
             AppActionResult(false, "فشل مشاركة الملف: ${e.localizedMessage}")
+        }
+    }
+
+    fun shareBackupFile(entry: ApkBackupEntry): AppActionResult {
+        val file = File(entry.filePath)
+        if (!file.exists()) return AppActionResult(false, "ملف النسخة الاحتياطية غير موجود.")
+        val mime = if (entry.isSplitBundle) "application/zip" else "application/vnd.android.package-archive"
+        return shareApkFile(file, mime)
+    }
+
+    fun installApkFile(file: File, packageHint: String = file.nameWithoutExtension): AppActionResult {
+        if (!file.exists() || !file.isFile) return AppActionResult(false, "ملف APK غير موجود.")
+
+        // 1. If Shizuku is authorized, stream bytes directly via stdin (`pm install -S <size> -r`)
+        // because Shizuku's adb-shell uid cannot read paths inside app-private filesDir directly.
+        try {
+            if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                val startMs = System.currentTimeMillis()
+                val newProcMethod = Shizuku::class.java.getDeclaredMethod(
+                    "newProcess",
+                    Array<String>::class.java,
+                    Array<String>::class.java,
+                    String::class.java
+                )
+                newProcMethod.isAccessible = true
+                val cmd = "pm install -r -S ${file.length()}"
+                val proc = newProcMethod.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
+                FileInputStream(file).use { inp ->
+                    proc.outputStream.use { out ->
+                        inp.copyTo(out)
+                        out.flush()
+                    }
+                }
+                val outText = proc.inputStream.bufferedReader().readText()
+                val errText = proc.errorStream.bufferedReader().readText()
+                val exit = proc.waitFor()
+                val ok = exit == 0 && outText.contains("Success", ignoreCase = true)
+                CommandAuditLogger.record(
+                    command = "$cmd < ${file.absolutePath}",
+                    executionPath = file.parent ?: "/",
+                    privilege = ExecutionPrivilege.SHIZUKU,
+                    executorBinary = "shizuku:newProcess(sh -c)",
+                    sourceModule = "مدير التطبيقات (App Manager)",
+                    exitCode = exit,
+                    success = ok,
+                    durationMs = System.currentTimeMillis() - startMs,
+                    stdout = outText,
+                    stderr = errText,
+                    timestampMillis = startMs
+                )
+                if (ok) {
+                    return AppActionResult(true, "تم تثبيت الحزمة عبر Shizuku بنجاح: $packageHint", outText)
+                }
+                val detail = errText.ifBlank { outText }.trim()
+                if (detail.contains("INSTALL_", ignoreCase = true)) {
+                    return AppActionResult(false, "رفض النظام تثبيت الحزمة: $detail", detail)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        // 2. If root (su) is available, try direct pm install; otherwise open Android system PackageInstaller
+        try {
+            val startMs = System.currentTimeMillis()
+            val suCmd = "pm install -r '${file.absolutePath}'"
+            val suProc = Runtime.getRuntime().exec(arrayOf("su", "-c", suCmd))
+            val outText = suProc.inputStream.bufferedReader().readText()
+            val errText = suProc.errorStream.bufferedReader().readText()
+            val exit = suProc.waitFor()
+            val ok = exit == 0 && outText.contains("Success", ignoreCase = true)
+            CommandAuditLogger.record(
+                command = suCmd,
+                executionPath = file.parent ?: "/",
+                privilege = ExecutionPrivilege.ROOT_SU,
+                executorBinary = "su -c",
+                sourceModule = "مدير التطبيقات (App Manager)",
+                exitCode = exit,
+                success = ok,
+                durationMs = System.currentTimeMillis() - startMs,
+                stdout = outText,
+                stderr = errText,
+                timestampMillis = startMs
+            )
+            if (ok) {
+                return AppActionResult(true, "تم تثبيت الحزمة بنجاح (Root): $packageHint", outText)
+            }
+            val detail = errText.ifBlank { outText }.trim()
+            if (detail.contains("INSTALL_", ignoreCase = true)) {
+                return AppActionResult(false, "رفض النظام تثبيت الحزمة: $detail", detail)
+            }
+        } catch (_: Exception) {
+        }
+
+        return try {
+            val installTarget = if (file.absolutePath.startsWith(context.filesDir.absolutePath) ||
+                file.absolutePath.startsWith(context.cacheDir.absolutePath)
+            ) {
+                file
+            } else {
+                val staged = File(context.cacheDir, "install_${file.name}")
+                file.copyTo(staged, overwrite = true)
+                staged
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", installTarget)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+            AppActionResult(true, "تم فتح مثبت الحزم للنظام لمتابعة التثبيت.")
+        } catch (e: Exception) {
+            AppActionResult(false, "تعذر بدء التثبيت: ${e.localizedMessage}")
         }
     }
 
@@ -344,20 +506,7 @@ class AppManagerRepository(private val context: Context) {
         if (!file.exists()) return AppActionResult(false, "ملف النسخة الاحتياطية غير موجود.")
 
         if (!entry.isSplitBundle) {
-            val shellRes = runPrivilegedShell("pm install -r '${file.absolutePath}'", "تم تثبيت التطبيق بنجاح: ${entry.packageName}")
-            if (shellRes.success) return shellRes
-
-            return try {
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "application/vnd.android.package-archive")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                context.startActivity(intent)
-                AppActionResult(true, "تم فتح مثبت الحزم للنظام لمتابعة التثبيت.")
-            } catch (e: Exception) {
-                AppActionResult(false, "تعذر بدء التثبيت: ${e.localizedMessage}")
-            }
+            return installApkFile(file, entry.packageName)
         } else {
             // Split APKS bundle install via pm install-create/write/commit when Shizuku/Root is active
             val tempUnpack = File(tempExternalApkDir, "install_split_${System.currentTimeMillis()}").apply { mkdirs() }
@@ -391,19 +540,119 @@ class AppManagerRepository(private val context: Context) {
         }
     }
 
-    fun launchComponentActivity(packageName: String, activityClass: String): AppActionResult {
-        if (!isSafeToken(packageName) || !isSafeToken(activityClass)) {
-            return AppActionResult(false, "معرف النشاط غير صالح.")
+    fun launchComponentActivity(packageName: String, activityClass: String): AppActionResult =
+        launchComponent(packageName, activityClass, AppComponentType.ACTIVITY)
+
+    fun launchComponent(
+        packageName: String,
+        componentClass: String,
+        type: AppComponentType = AppComponentType.ACTIVITY
+    ): AppActionResult {
+        if (!isSafeToken(packageName) || !isSafeToken(componentClass)) {
+            return AppActionResult(false, "معرف المكون غير صالح.")
         }
-        return try {
-            val intent = Intent().apply {
-                component = ComponentName(packageName, activityClass)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val shortName = componentClass.substringAfterLast('.')
+        return when (type) {
+            AppComponentType.ACTIVITY -> try {
+                val intent = Intent().apply {
+                    component = ComponentName(packageName, componentClass)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                context.startActivity(intent)
+                AppActionResult(true, "تم تشغيل النشاط: $shortName")
+            } catch (_: Exception) {
+                runPrivilegedShell(
+                    "am start -n '$packageName/$componentClass'",
+                    "تم تشغيل النشاط عبر الشيل: $shortName"
+                )
             }
-            context.startActivity(intent)
-            AppActionResult(true, "تم تشغيل النشاط: ${activityClass.substringAfterLast('.')}")
-        } catch (_: Exception) {
-            runPrivilegedShell("am start -n '$packageName/$activityClass'", "تم تشغيل النشاط عبر الشيل: ${activityClass.substringAfterLast('.')}")
+
+            AppComponentType.SERVICE -> try {
+                val intent = Intent().apply {
+                    component = ComponentName(packageName, componentClass)
+                }
+                context.startService(intent)
+                AppActionResult(true, "تم تشغيل الخدمة: $shortName")
+            } catch (_: Exception) {
+                runPrivilegedShell(
+                    "am startservice -n '$packageName/$componentClass'",
+                    "تم تشغيل الخدمة عبر الشيل: $shortName"
+                )
+            }
+
+            AppComponentType.RECEIVER -> try {
+                val intent = Intent().apply {
+                    component = ComponentName(packageName, componentClass)
+                }
+                context.sendBroadcast(intent)
+                AppActionResult(true, "تم إرسال البث للمستقبل: $shortName")
+            } catch (_: Exception) {
+                runPrivilegedShell(
+                    "am broadcast -n '$packageName/$componentClass'",
+                    "تم إرسال البث للمستقبل عبر الشيل: $shortName"
+                )
+            }
+
+            AppComponentType.PROVIDER -> {
+                AppActionResult(false, "مزودات المحتوى (Providers) لا تدعم التشغيل المباشر كشاشة أو خدمة.")
+            }
+        }
+    }
+
+    fun createDesktopComponentShortcut(
+        packageName: String,
+        componentClass: String,
+        componentType: AppComponentType,
+        shortcutLabel: String,
+        sourceDir: String? = null
+    ): AppActionResult {
+        if (componentType == AppComponentType.PROVIDER) {
+            return AppActionResult(false, "لا يمكن إنشاء اختصار تشغيل لمزود محتوى (Provider).")
+        }
+        if (!isSafeToken(packageName) || !isSafeToken(componentClass)) {
+            return AppActionResult(false, "معرف المكون غير صالح لإنشاء الاختصار.")
+        }
+        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(context)) {
+            return AppActionResult(false, "مشغل التطبيقات الحالي لا يدعم إضافة اختصارات لسطح المكتب.")
+        }
+
+        val finalLabel = shortcutLabel.trim()
+            .ifBlank { componentClass.substringAfterLast('.') }
+            .take(64)
+
+        val shortcutId = buildComponentShortcutId(packageName, componentClass)
+        val launchIntent = buildComponentShortcutIntent(context, packageName, componentClass, componentType)
+
+        val rawBitmap = loadAppIconBitmap(packageName, sourceDir, sizePx = 192)
+        val scaledBitmap = rawBitmap?.let { bmp ->
+            if (bmp.width > 192 || bmp.height > 192) {
+                Bitmap.createScaledBitmap(bmp, 192, 192, true)
+            } else {
+                bmp
+            }
+        }
+        val iconCompat = if (scaledBitmap != null) {
+            IconCompat.createWithBitmap(scaledBitmap)
+        } else {
+            IconCompat.createWithResource(context, R.mipmap.ic_launcher)
+        }
+
+        return try {
+            val shortcutInfo = ShortcutInfoCompat.Builder(context, shortcutId)
+                .setShortLabel(finalLabel)
+                .setLongLabel(finalLabel)
+                .setIcon(iconCompat)
+                .setIntent(launchIntent)
+                .build()
+
+            val accepted = ShortcutManagerCompat.requestPinShortcut(context, shortcutInfo, null)
+            if (accepted) {
+                AppActionResult(true, "تم إرسال اختصار \"$finalLabel\" إلى سطح المكتب.")
+            } else {
+                AppActionResult(false, "تعذر إضافة الاختصار إلى سطح المكتب.")
+            }
+        } catch (e: Exception) {
+            AppActionResult(false, "تعذر إنشاء الاختصار: ${e.localizedMessage ?: "خطأ غير معروف"}")
         }
     }
 
@@ -748,9 +997,16 @@ class AppManagerRepository(private val context: Context) {
             emptyList()
         }
 
-        var totalApkSize = File(appInfo.sourceDir).takeIf { it.exists() }?.length() ?: 0L
+        val srcPath = appInfo.sourceDir
+        var totalApkSize = if (!srcPath.isNullOrBlank()) {
+            File(srcPath).takeIf { it.exists() }?.length() ?: 0L
+        } else {
+            0L
+        }
         for (sp in splitDirs) {
-            totalApkSize += File(sp).takeIf { it.exists() }?.length() ?: 0L
+            if (sp.isNotBlank()) {
+                totalApkSize += File(sp).takeIf { it.exists() }?.length() ?: 0L
+            }
         }
 
         val versionCodeCompat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -838,9 +1094,11 @@ class AppManagerRepository(private val context: Context) {
     }
 
     private fun runPrivilegedShell(command: String, successMessage: String): AppActionResult {
+        val execPath = CommandAuditLogger.extractTargetPaths(command, "/data/app").firstOrNull() ?: "/data/app"
         // 1. Prefer Shizuku if binder is alive and user granted API_V23 permission
         try {
             if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                val startMs = System.currentTimeMillis()
                 val newProcMethod = Shizuku::class.java.getDeclaredMethod(
                     "newProcess",
                     Array<String>::class.java,
@@ -852,6 +1110,19 @@ class AppManagerRepository(private val context: Context) {
                 val out = proc.inputStream.bufferedReader().readText()
                 val err = proc.errorStream.bufferedReader().readText()
                 val exit = proc.waitFor()
+                CommandAuditLogger.record(
+                    command = command,
+                    executionPath = execPath,
+                    privilege = ExecutionPrivilege.SHIZUKU,
+                    executorBinary = "shizuku:newProcess(sh -c)",
+                    sourceModule = "مدير التطبيقات (App Manager)",
+                    exitCode = exit,
+                    success = exit == 0,
+                    durationMs = System.currentTimeMillis() - startMs,
+                    stdout = out,
+                    stderr = err,
+                    timestampMillis = startMs
+                )
                 if (exit == 0) {
                     return AppActionResult(
                         success = true,
@@ -867,11 +1138,25 @@ class AppManagerRepository(private val context: Context) {
         }
 
         // 2. Fallback to authorized su shell if available
+        val startMs = System.currentTimeMillis()
         return try {
             val suProc = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
             val out = suProc.inputStream.bufferedReader().readText()
             val err = suProc.errorStream.bufferedReader().readText()
             val exit = suProc.waitFor()
+            CommandAuditLogger.record(
+                command = command,
+                executionPath = execPath,
+                privilege = ExecutionPrivilege.ROOT_SU,
+                executorBinary = "su -c",
+                sourceModule = "مدير التطبيقات (App Manager)",
+                exitCode = exit,
+                success = exit == 0,
+                durationMs = System.currentTimeMillis() - startMs,
+                stdout = out,
+                stderr = err,
+                timestampMillis = startMs
+            )
             if (exit == 0) {
                 AppActionResult(
                     success = true,
@@ -887,6 +1172,18 @@ class AppManagerRepository(private val context: Context) {
                 )
             }
         } catch (e: Exception) {
+            CommandAuditLogger.record(
+                command = command,
+                executionPath = execPath,
+                privilege = ExecutionPrivilege.ROOT_SU,
+                executorBinary = "su -c",
+                sourceModule = "مدير التطبيقات (App Manager)",
+                exitCode = -1,
+                success = false,
+                durationMs = System.currentTimeMillis() - startMs,
+                stderr = e.localizedMessage ?: "Permission denied",
+                timestampMillis = startMs
+            )
             AppActionResult(
                 success = false,
                 message = "يتطلب هذا الإجراء تفعيل Shizuku أو صلاحية Root: ${e.localizedMessage ?: "Permission denied"}"
@@ -895,12 +1192,40 @@ class AppManagerRepository(private val context: Context) {
     }
 
     private fun runUnprivilegedShell(command: String): AppActionResult {
+        val startMs = System.currentTimeMillis()
+        val execPath = CommandAuditLogger.extractTargetPaths(command, "/").firstOrNull() ?: "/"
         return try {
             val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", command))
             val out = proc.inputStream.bufferedReader().readText()
+            val err = proc.errorStream.bufferedReader().readText()
             val exit = proc.waitFor()
+            CommandAuditLogger.record(
+                command = command,
+                executionPath = execPath,
+                privilege = ExecutionPrivilege.STANDARD_USER,
+                executorBinary = "sh -c",
+                sourceModule = "مدير التطبيقات (App Manager)",
+                exitCode = exit,
+                success = exit == 0,
+                durationMs = System.currentTimeMillis() - startMs,
+                stdout = out,
+                stderr = err,
+                timestampMillis = startMs
+            )
             AppActionResult(exit == 0, "", out)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CommandAuditLogger.record(
+                command = command,
+                executionPath = execPath,
+                privilege = ExecutionPrivilege.STANDARD_USER,
+                executorBinary = "sh -c",
+                sourceModule = "مدير التطبيقات (App Manager)",
+                exitCode = -1,
+                success = false,
+                durationMs = System.currentTimeMillis() - startMs,
+                stderr = e.localizedMessage ?: "Shell error",
+                timestampMillis = startMs
+            )
             AppActionResult(false, "", "")
         }
     }
@@ -966,6 +1291,38 @@ class AppManagerRepository(private val context: Context) {
     }
 
     companion object {
+        fun buildComponentShortcutId(packageName: String, componentClass: String): String {
+            val raw = "comp_${packageName}_${componentClass}"
+            if (raw.length <= 96) return raw
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(raw.toByteArray(Charsets.UTF_8))
+                .take(8)
+                .joinToString("") { "%02x".format(it) }
+            val tail = componentClass.substringAfterLast('.').take(28)
+            return "comp_${packageName.take(40)}_${tail}_$digest"
+        }
+
+        fun buildComponentShortcutIntent(
+            context: Context,
+            packageName: String,
+            componentClass: String,
+            type: AppComponentType
+        ): Intent {
+            return Intent(context, ComponentShortcutActivity::class.java).apply {
+                action = ComponentShortcutActivity.ACTION_LAUNCH_COMPONENT_SHORTCUT
+                data = Uri.Builder()
+                    .scheme("toolssa")
+                    .authority("component")
+                    .appendPath(packageName)
+                    .appendPath(componentClass)
+                    .build()
+                putExtra(ComponentShortcutActivity.EXTRA_PACKAGE_NAME, packageName)
+                putExtra(ComponentShortcutActivity.EXTRA_COMPONENT_CLASS, componentClass)
+                putExtra(ComponentShortcutActivity.EXTRA_COMPONENT_TYPE, type.name)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+        }
+
         fun parseAppOpsOutput(rawOutput: String): List<AppOpEntry> {
             val entries = mutableListOf<AppOpEntry>()
             val lines = rawOutput.lines()

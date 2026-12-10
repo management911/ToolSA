@@ -759,6 +759,18 @@ fun AppManagerScreen(
                 onLaunchActivity = { className ->
                     viewModel.launchComponentActivity(detail.summary.packageName, className)
                 },
+                onLaunchComponent = { className, type ->
+                    viewModel.launchComponent(detail.summary.packageName, className, type)
+                },
+                onCreateComponentShortcut = { comp, customLabel ->
+                    viewModel.createComponentDesktopShortcut(
+                        packageName = detail.summary.packageName,
+                        componentClass = comp.name,
+                        type = comp.type,
+                        customLabel = customLabel,
+                        sourceDir = detail.summary.sourceDir
+                    )
+                },
                 onExportRules = {
                     val rulesText = viewModel.buildPackageRulesExport(detail)
                     clipboard.setText(androidx.compose.ui.text.AnnotatedString(rulesText))

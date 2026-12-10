@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.AddToHomeScreen
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -56,6 +57,8 @@ fun AppDetailsDialog(
     onTogglePermission: (permName: String, grant: Boolean) -> Unit,
     onUpdateAppOp: (opName: String, mode: String) -> Unit,
     onLaunchActivity: (className: String) -> Unit = {},
+    onLaunchComponent: (className: String, type: AppComponentType) -> Unit = { className, _ -> onLaunchActivity(className) },
+    onCreateComponentShortcut: (comp: AppComponentEntry, customLabel: String) -> Unit = { _, _ -> },
     onExportRules: () -> Unit = {}
 ) {
     val isRtl = appLanguage == "ar"
@@ -66,6 +69,7 @@ fun AppDetailsDialog(
     var selectedTab by remember { mutableStateOf(AppDetailTab.OVERVIEW) }
     var componentFilter by remember { mutableStateOf(AppComponentType.ACTIVITY) }
     var searchInTab by remember { mutableStateOf("") }
+    var selectedComponentForAction by remember { mutableStateOf<AppComponentEntry?>(null) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -356,11 +360,31 @@ fun AppDetailsDialog(
                             if (list.isEmpty()) {
                                 item { EmptyTabMessage(if (isRtl) "لا توجد مكونات مطابقة." else "No matching components.") }
                             } else {
+                                if (!summary.isExternalArchive) {
+                                    item {
+                                        Text(
+                                            text = if (isRtl) {
+                                                "اضغط على أي مكون لتشغيله أو إنشاء اختصار له على سطح المكتب"
+                                            } else {
+                                                "Tap any component to launch it or create a home screen shortcut"
+                                            },
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
                                 items(list) { comp ->
+                                    val isRunnable = !summary.isExternalArchive &&
+                                        comp.type != AppComponentType.PROVIDER &&
+                                        comp.isEnabled
                                     Card(
                                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
                                         shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.fillMaxWidth()
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { selectedComponentForAction = comp }
+                                            .testTag("component_card_${comp.shortName}")
                                     ) {
                                         Row(
                                             modifier = Modifier
@@ -392,16 +416,32 @@ fun AppDetailsDialog(
                                                     }
                                                 }
                                             }
-                                            if (!summary.isExternalArchive && comp.type == AppComponentType.ACTIVITY && comp.isExported && comp.isEnabled) {
+                                            if (isRunnable) {
                                                 IconButton(
-                                                    onClick = { onLaunchActivity(comp.name) },
-                                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                                    onClick = { selectedComponentForAction = comp },
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .testTag("component_shortcut_btn_${comp.shortName}")
                                                 ) {
                                                     Icon(
-                                                        imageVector = Icons.Default.PlayArrow,
-                                                        contentDescription = if (isRtl) "تشغيل النشاط" else "Launch Activity",
-                                                        tint = MaterialTheme.colorScheme.primary
+                                                        imageVector = Icons.AutoMirrored.Filled.AddToHomeScreen,
+                                                        contentDescription = if (isRtl) "إنشاء اختصار على سطح المكتب" else "Create Desktop Shortcut",
+                                                        tint = MaterialTheme.colorScheme.secondary
                                                     )
+                                                }
+                                                if (comp.type == AppComponentType.ACTIVITY && comp.isExported) {
+                                                    IconButton(
+                                                        onClick = { onLaunchComponent(comp.name, comp.type) },
+                                                        modifier = Modifier
+                                                            .minimumInteractiveComponentSize()
+                                                            .testTag("component_launch_btn_${comp.shortName}")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.PlayArrow,
+                                                            contentDescription = if (isRtl) "تشغيل المكون" else "Launch Component",
+                                                            tint = MaterialTheme.colorScheme.primary
+                                                        )
+                                                    }
                                                 }
                                             }
                                             if (!summary.isExternalArchive) {
@@ -661,6 +701,190 @@ fun AppDetailsDialog(
                 }
             }
         }
+    }
+
+    selectedComponentForAction?.let { comp ->
+        var shortcutLabel by remember(comp.name) {
+            mutableStateOf(comp.shortName.ifBlank { comp.name.substringAfterLast('.') })
+        }
+        val canPinOrRun = !summary.isExternalArchive && comp.type != AppComponentType.PROVIDER
+        AlertDialog(
+            onDismissRequest = { selectedComponentForAction = null },
+            modifier = Modifier.testTag("component_action_dialog"),
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = comp.shortName,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = comp.name,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        SmallTag(comp.type.name, MaterialTheme.colorScheme.primary)
+                        SmallTag(
+                            text = if (comp.isExported) "EXPORTED" else "PRIVATE",
+                            color = if (comp.isExported) Color(0xFFF59E0B) else MaterialTheme.colorScheme.secondary
+                        )
+                        SmallTag(
+                            text = if (comp.isEnabled) "ENABLED" else "DISABLED",
+                            color = if (comp.isEnabled) Color(0xFF10B981) else MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    if (canPinOrRun) {
+                        OutlinedTextField(
+                            value = shortcutLabel,
+                            onValueChange = { shortcutLabel = it.take(64) },
+                            label = {
+                                Text(if (isRtl) "اسم الاختصار على سطح المكتب" else "Home Screen Shortcut Label")
+                            },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("shortcut_label_input")
+                        )
+
+                        Button(
+                            onClick = {
+                                onCreateComponentShortcut(comp, shortcutLabel)
+                                selectedComponentForAction = null
+                            },
+                            enabled = comp.isEnabled,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("create_component_shortcut_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.AddToHomeScreen,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (isRtl) "إنشاء اختصار على سطح المكتب" else "Create Desktop Shortcut"
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = {
+                                onLaunchComponent(comp.name, comp.type)
+                                selectedComponentForAction = null
+                            },
+                            enabled = comp.isEnabled,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("launch_component_now_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (isRtl) "تشغيل المكون الآن" else "Launch Component Now"
+                            )
+                        }
+
+                        if (!comp.isEnabled) {
+                            Text(
+                                text = if (isRtl) {
+                                    "المكون معطل حالياً. قم بتفعيله أولاً لتشغيله أو إنشاء اختصار له."
+                                } else {
+                                    "Component is disabled. Enable it first to run or pin a shortcut."
+                                },
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        } else if (!comp.isExported) {
+                            Text(
+                                text = if (isRtl) {
+                                    "ملاحظة: هذا المكون خاص (غير مصدّر)، لذا يتطلب تشغيله من الاختصار تفعيل Shizuku أو صلاحية Root."
+                                } else {
+                                    "Note: This component is not exported; launching via shortcut requires Shizuku or Root."
+                                },
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else if (comp.type == AppComponentType.PROVIDER) {
+                        Text(
+                            text = if (isRtl) {
+                                "مزودات المحتوى (Providers) لا يمكن تشغيلها كشاشات أو تثبيتها كاختصار مباشر."
+                            } else {
+                                "Content Providers cannot be directly launched or pinned as shortcuts."
+                            },
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (!summary.isExternalArchive) {
+                        OutlinedButton(
+                            onClick = {
+                                onToggleComponent(comp.name, !comp.isEnabled)
+                                selectedComponentForAction = null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("toggle_component_state_button")
+                        ) {
+                            Icon(
+                                imageVector = if (comp.isEnabled) Icons.Default.ToggleOff else Icons.Default.ToggleOn,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (comp.isEnabled) {
+                                    if (isRtl) "تعطيل المكون" else "Disable Component"
+                                } else {
+                                    if (isRtl) "تفعيل المكون" else "Enable Component"
+                                }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(comp.name))
+                        selectedComponentForAction = null
+                    },
+                    modifier = Modifier.testTag("copy_component_name_button")
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(if (isRtl) "نسخ الاسم" else "Copy Name")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { selectedComponentForAction = null },
+                    modifier = Modifier.testTag("close_component_dialog_button")
+                ) {
+                    Text(if (isRtl) "إغلاق" else "Close")
+                }
+            }
+        )
     }
 }
 

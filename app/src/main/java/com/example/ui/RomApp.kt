@@ -1,5 +1,8 @@
 package com.example.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -12,10 +15,15 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -27,19 +35,28 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.FsExecutionBackend
+import com.example.data.OperationProgressState
 import com.example.data.RomFile
 import com.example.data.RomInfo
+import com.example.data.RootArchiveInfo
 import com.example.data.permissionsFromSymbolic
 import com.example.data.permissionsToSymbolic
 import com.example.ui.theme.*
@@ -63,6 +80,17 @@ fun RomApp(viewModel: RomViewModel) {
     val appLanguage by viewModel.appLanguage.collectAsStateWithLifecycle()
     val shizukuStatus by viewModel.shizukuStatus.collectAsStateWithLifecycle()
     val binaryViewerState by viewModel.binaryViewerState.collectAsStateWithLifecycle()
+    val activeFsBackend by viewModel.activeFsBackend.collectAsStateWithLifecycle()
+    val fsDirectoryError by viewModel.fsDirectoryError.collectAsStateWithLifecycle()
+    val rootArchives by viewModel.rootArchives.collectAsStateWithLifecycle()
+    val isPullingRootArchive by viewModel.isPullingRootArchive.collectAsStateWithLifecycle()
+    val isRestoringRootArchive by viewModel.isRestoringRootArchive.collectAsStateWithLifecycle()
+    val rootPullProgressFraction by viewModel.rootPullProgressFraction.collectAsStateWithLifecycle()
+    val rootPullProgressText by viewModel.rootPullProgressText.collectAsStateWithLifecycle()
+    val operationProgress by viewModel.operationProgress.collectAsStateWithLifecycle()
+    val activeRootArchive by viewModel.activeRootArchive.collectAsStateWithLifecycle()
+    val rootArchiveEntries by viewModel.rootArchiveEntries.collectAsStateWithLifecycle()
+    val editingArchiveEntry by viewModel.editingArchiveEntry.collectAsStateWithLifecycle()
     val t = remember(appLanguage) { { key: String -> Translator.translate(key, appLanguage) } }
 
     var activeTab by remember { mutableStateOf(0) } // 0: Dashboard, 1: Files, 2: Root Inject, 3: Flash ZIP, 4: Saved Mods, 5: Python, 6: Settings
@@ -120,8 +148,32 @@ fun RomApp(viewModel: RomViewModel) {
 
     // Dialog flags
     var showCreateDialog by remember { mutableStateOf(false) }
+    var showRootArchiveDialog by remember { mutableStateOf(false) }
+    var pendingExportArchive by remember { mutableStateOf<RootArchiveInfo?>(null) }
+    var pendingRestoreCleanFlag by remember { mutableStateOf(true) }
     var editingTextContent by remember { mutableStateOf<String?>(null) }
     var currentExplorerPath by remember { mutableStateOf("/") } // physical path on device
+
+    val exportRootArchiveLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri: Uri? ->
+        val target = pendingExportArchive
+        pendingExportArchive = null
+        if (uri != null && target != null) {
+            viewModel.exportRootArchiveToUri(target, uri)
+        }
+    }
+
+    val importRestoreZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri?.let {
+            viewModel.restoreExternalZipFromUri(
+                uri = it,
+                cleanTargetBeforeWrite = pendingRestoreCleanFlag
+            )
+        }
+    }
 
     LaunchedEffect(currentExplorerPath) {
         viewModel.loadPhysicalDirectory(currentExplorerPath)
@@ -131,33 +183,35 @@ fun RomApp(viewModel: RomViewModel) {
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            CenterAlignedTopAppBar(
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Kitchen,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(28.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = t("app_name"),
-                            fontFamily = FontFamily.SansSerif,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            fontSize = 20.sp
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground
+            if (activeTab != 9 && activeTab != 10) {
+                CenterAlignedTopAppBar(
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Kitchen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = t("app_name"),
+                                fontFamily = FontFamily.SansSerif,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                fontSize = 20.sp
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        titleContentColor = MaterialTheme.colorScheme.onBackground
+                    )
                 )
-            )
+            }
         },
         bottomBar = {
             Box(
@@ -195,7 +249,11 @@ fun RomApp(viewModel: RomViewModel) {
                             Triple(9, Icons.Default.Computer, "tab_terminal"),
                             Triple(10, Icons.Default.Code, "tab_python"),
                             Triple(11, Icons.Default.Settings, "tab_settings"),
-                            Triple(12, Icons.Default.Apps, "tab_app_manager")
+                            Triple(12, Icons.Default.Apps, "tab_app_manager"),
+                            Triple(13, Icons.AutoMirrored.Filled.CompareArrows, "tab_mt_manager"),
+                            Triple(14, Icons.Default.Android, "tab_apk_studio"),
+                            Triple(15, Icons.Default.Analytics, "tab_verbose_logs"),
+                            Triple(16, Icons.Default.Storage, "tab_rom_reclaim")
                         )
                         tabs.forEach { (index, icon, labelKey) ->
                             val isSelected = activeTab == index
@@ -255,10 +313,18 @@ fun RomApp(viewModel: RomViewModel) {
                     filesList = filesList,
                     searchQuery = searchQuery,
                     currentPath = currentExplorerPath,
+                    activeFsBackend = activeFsBackend,
+                    fsDirectoryError = fsDirectoryError,
+                    isShizukuAuthorized = shizukuStatus.hasPermission && shizukuStatus.isBinderAlive,
                     onPathChanged = { currentExplorerPath = it },
                     onSearchQueryChanged = { viewModel.updateSearchQuery(it) },
                     onFileSelected = { viewModel.selectFile(it) },
-                    onCreateNewItem = { showCreateDialog = true }
+                    onCreateNewItem = { showCreateDialog = true },
+                    onOpenRootArchiveDialog = {
+                        viewModel.loadRootArchives()
+                        showRootArchiveDialog = true
+                    },
+                    onRequestShizuku = { viewModel.requestShizukuPermission() }
                 )
                 2 -> LaunchRootScreen(
                     viewModel = viewModel,
@@ -299,7 +365,10 @@ fun RomApp(viewModel: RomViewModel) {
                     viewModel = viewModel,
                     appLanguage = appLanguage
                 )
-                10 -> PythonToolsScreen(viewModel = viewModel)
+                10 -> PythonToolsScreen(
+                    viewModel = viewModel,
+                    appLanguage = appLanguage
+                )
                 11 -> SettingsScreen(
                     appLanguage = appLanguage,
                     onLanguageChanged = { viewModel.updateLanguage(it) },
@@ -312,42 +381,136 @@ fun RomApp(viewModel: RomViewModel) {
                     viewModel = viewModel,
                     appLanguage = appLanguage
                 )
+                13 -> MtManagerScreen(
+                    viewModel = viewModel,
+                    appLanguage = appLanguage
+                )
+                14 -> ApkStudioScreen(
+                    viewModel = viewModel,
+                    appLanguage = appLanguage
+                )
+                15 -> VerboseAnalyticsScreen(
+                    viewModel = viewModel,
+                    appLanguage = appLanguage
+                )
+                16 -> RomStorageReclaimScreen(
+                    viewModel = viewModel,
+                    appLanguage = appLanguage
+                )
             }
 
-            // Global Loading overlay
-            if (isLoading) {
+            // Global Loading & Interactive Operation Progress Overlay
+            if (isLoading || operationProgress.isActive) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.7f))
-                        .clickable(enabled = false) {},
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .clickable(enabled = false) {}
+                        .testTag("global_progress_overlay"),
                     contentAlignment = Alignment.Center
                 ) {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.padding(24.dp)
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth(0.88f)
+                            .widthIn(max = 460.dp)
+                            .padding(20.dp)
                     ) {
                         Column(
-                            modifier = Modifier.padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                            Spacer(modifier = Modifier.height(16.dp))
-                            Text(
-                                text = t("status_saving"),
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                fontSize = 16.sp
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = t("status_saving_desc"),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 12.sp,
-                                textAlign = TextAlign.Center
-                            )
+                            if (operationProgress.isActive) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = operationProgress.title.ifBlank { t("status_saving") },
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontSize = 15.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (!operationProgress.isIndeterminate) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer
+                                        ) {
+                                            Text(
+                                                text = "${operationProgress.percent}%",
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 12.sp,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (operationProgress.isIndeterminate) {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(8.dp)
+                                            .clip(RoundedCornerShape(4.dp)),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        progress = { operationProgress.fraction },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(8.dp)
+                                            .clip(RoundedCornerShape(4.dp)),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                }
+                                if (operationProgress.total > 0) {
+                                    Text(
+                                        text = "${operationProgress.completed} / ${operationProgress.total}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                                if (operationProgress.currentItem.isNotBlank()) {
+                                    Text(
+                                        text = operationProgress.currentItem,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            } else {
+                                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = t("status_saving"),
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontSize = 16.sp
+                                )
+                                Text(
+                                    text = t("status_saving_desc"),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 12.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                         }
                     }
                 }
@@ -357,6 +520,8 @@ fun RomApp(viewModel: RomViewModel) {
             selectedFile?.let { romFile ->
                 PermissionEditDialog(
                     romFile = romFile,
+                    activeBackend = activeFsBackend,
+                    onRequestShizuku = { viewModel.requestShizukuPermission() },
                     onDismiss = { viewModel.selectFile(null) },
                     onSave = { permissions, owner, group, applyRecursively ->
                         viewModel.updatePermissions(romFile, permissions, owner, group, applyRecursively)
@@ -375,7 +540,45 @@ fun RomApp(viewModel: RomViewModel) {
                 )
             }
 
-            // Binary File Reader Dialog (Hex + ASCII / Bits 0-1 / Strings)
+            // Root Archive Pull / Export / Browse & Edit / Clean & Restore Dialog
+            if (showRootArchiveDialog) {
+                RootArchiveDialog(
+                    currentExplorerPath = currentExplorerPath,
+                    activeBackend = activeFsBackend,
+                    shizukuStatus = shizukuStatus,
+                    archives = rootArchives,
+                    isPulling = isPullingRootArchive,
+                    isRestoring = isRestoringRootArchive,
+                    pullProgressFraction = rootPullProgressFraction,
+                    pullProgressText = rootPullProgressText,
+                    activeArchive = activeRootArchive,
+                    archiveEntries = rootArchiveEntries,
+                    onDismiss = { showRootArchiveDialog = false },
+                    onRequestShizuku = { viewModel.requestShizukuPermission() },
+                    onOpenShizukuApp = { viewModel.openShizukuManager() },
+                    onPullToZip = { src, includeVirtual -> viewModel.pullRootFilesToZip(src, includeVirtual) },
+                    onExportToStorage = { archive ->
+                        pendingExportArchive = archive
+                        exportRootArchiveLauncher.launch(archive.fileName)
+                    },
+                    onShareArchive = { archive -> viewModel.shareRootArchive(archive) },
+                    onOpenArchive = { archive -> viewModel.openRootArchiveForEditing(archive) },
+                    onCloseArchiveViewer = { viewModel.closeRootArchiveViewer() },
+                    onEditEntry = { entry -> viewModel.openArchiveEntryForEditing(entry) },
+                    onOpenEntryBinary = { entry -> viewModel.openArchiveEntryInBinaryReader(entry) },
+                    onRemoveEntry = { entry -> viewModel.removeEntryFromRootArchive(entry) },
+                    onRestoreArchive = { archive, cleanBeforeWrite ->
+                        viewModel.restoreRootArchiveToOriginal(archive, cleanBeforeWrite)
+                    },
+                    onImportAndRestoreFromStorage = { cleanBeforeWrite ->
+                        pendingRestoreCleanFlag = cleanBeforeWrite
+                        importRestoreZipLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
+                    },
+                    onDeleteArchive = { archive -> viewModel.deleteRootArchive(archive) }
+                )
+            }
+
+            // Binary File Reader & Interactive Hex/Bit Editor Dialog
             if (binaryViewerState.isVisible) {
                 BinaryReaderDialog(
                     state = binaryViewerState,
@@ -384,7 +587,10 @@ fun RomApp(viewModel: RomViewModel) {
                     onLoadPage = { offset, pageSize -> viewModel.loadBinaryPage(offset, pageSize) },
                     onSearchBytes = { query, isHex -> viewModel.searchInBinaryFile(query, isHex) },
                     onPickFile = { openBinaryFileLauncher.launch(arrayOf("*/*")) },
-                    onCopiedNotice = { msg -> viewModel.showToastNotice(msg) }
+                    onCopiedNotice = { msg -> viewModel.showToastNotice(msg) },
+                    onEditBytes = { off, hexOrText, isHex -> viewModel.editBinaryBytes(off, hexOrText, isHex) },
+                    onReplaceAllBytes = { findQ, replaceQ, isHex -> viewModel.replaceAllInBinary(findQ, replaceQ, isHex) },
+                    onRepairDexChecksum = { viewModel.repairCurrentDexChecksums() }
                 )
             }
 
@@ -415,6 +621,18 @@ fun RomApp(viewModel: RomViewModel) {
                         }
                     )
                 }
+            }
+
+            // Full-screen Text Editor Dialog for Compressed Root ZIP Archive Entries
+            editingArchiveEntry?.let { (entry, text) ->
+                TextEditorDialog(
+                    filename = entry.name,
+                    initialContent = text,
+                    onDismiss = { viewModel.dismissArchiveEntryEditor() },
+                    onSave = { newText ->
+                        viewModel.saveEditedArchiveEntry(newText)
+                    }
+                )
             }
         }
     }
@@ -846,10 +1064,15 @@ fun FileExplorerScreen(
     filesList: List<RomFile>,
     searchQuery: String,
     currentPath: String,
+    activeFsBackend: FsExecutionBackend = FsExecutionBackend.STANDARD_IO,
+    fsDirectoryError: String? = null,
+    isShizukuAuthorized: Boolean = false,
     onPathChanged: (String) -> Unit,
     onSearchQueryChanged: (String) -> Unit,
     onFileSelected: (RomFile) -> Unit,
-    onCreateNewItem: () -> Unit
+    onCreateNewItem: () -> Unit,
+    onOpenRootArchiveDialog: () -> Unit = {},
+    onRequestShizuku: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val targetBinaryPath by viewModel.targetBinaryPath.collectAsStateWithLifecycle()
@@ -1035,6 +1258,7 @@ fun FileExplorerScreen(
 
             val quickPaths = listOf(
                 "/" to "Root /",
+                "/proc" to "/proc",
                 "/vendor/lib64" to "/vendor/lib64",
                 "/vendor" to "/vendor",
                 "/system" to "/system",
@@ -1143,6 +1367,95 @@ fun FileExplorerScreen(
                 .weight(1f),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            item(key = "shizuku_fs_and_root_zip_card") {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                    ),
+                    border = BorderStroke(
+                        1.dp,
+                        if (activeFsBackend == FsExecutionBackend.SHIZUKU)
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AdminPanelSettings,
+                                    contentDescription = null,
+                                    tint = if (activeFsBackend == FsExecutionBackend.SHIZUKU)
+                                        MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                                )
+                                Column {
+                                    Text(
+                                        text = "واجهة ملفات النظام و chmod",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "المحرك النشط: ${activeFsBackend.labelAr}",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+
+                            if (!isShizukuAuthorized) {
+                                OutlinedButton(
+                                    onClick = onRequestShizuku,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("explorer_grant_shizuku_button")
+                                ) {
+                                    Text("تفعيل Shizuku", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        if (!fsDirectoryError.isNullOrBlank()) {
+                            Text(
+                                text = fsDirectoryError,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+
+                        Button(
+                            onClick = onOpenRootArchiveDialog,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("explorer_pull_root_zip_button")
+                        ) {
+                            Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "سحب ملفات الجذر وضغطها (ZIP) • نقل للذاكرة وتعديل",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
             item(key = "binary_integrity_dashboard") {
                 BinaryIntegrityDashboard(
                     targetPath = targetBinaryPath,
@@ -1197,6 +1510,7 @@ fun FileExplorerScreen(
                         item = item,
                         searchMode = searchQuery.isNotEmpty(),
                         isSelectedBinary = isSelectedBinary,
+                        onEditChmod = { onFileSelected(item) },
                         onOpenBinaryReader = if (!item.isDirectory) {
                             { viewModel.openBinaryReaderForFile(item) }
                         } else null,
@@ -1223,6 +1537,7 @@ fun FileRowItem(
     item: RomFile,
     searchMode: Boolean,
     isSelectedBinary: Boolean = false,
+    onEditChmod: (() -> Unit)? = null,
     onOpenBinaryReader: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
@@ -1251,6 +1566,21 @@ fun FileRowItem(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.End
         ) {
+            if (onEditChmod != null) {
+                IconButton(
+                    onClick = onEditChmod,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("chmod_button_${item.name}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AdminPanelSettings,
+                        contentDescription = "تعديل chmod",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
             if (onOpenBinaryReader != null) {
                 IconButton(
                     onClick = onOpenBinaryReader,
@@ -3127,6 +3457,8 @@ fun PreCompressionShellSection(
 @Composable
 fun PermissionEditDialog(
     romFile: RomFile,
+    activeBackend: FsExecutionBackend = FsExecutionBackend.STANDARD_IO,
+    onRequestShizuku: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSave: (permissions: Int, owner: String, group: String, applyRecursively: Boolean) -> Unit,
     onOpenEditor: () -> Unit,
@@ -3138,11 +3470,15 @@ fun PermissionEditDialog(
     
     var applyRecursivelyState by remember { mutableStateOf(false) }
 
-    // Checkboxes States for Octal Permissions (initialized from current permission)
-    val octalStr = romFile.permissions.toString().padStart(3, '0')
-    val uDigit = octalStr[0].toString().toIntOrNull() ?: 6
-    val gDigit = octalStr[1].toString().toIntOrNull() ?: 4
-    val oDigit = octalStr[2].toString().toIntOrNull() ?: 4
+    // Checkboxes States for Octal Permissions (supports 3-digit and 4-digit modes like 4755)
+    val rawOctal = romFile.permissions.toString().padStart(3, '0')
+    var specialBit by remember {
+        mutableStateOf(if (rawOctal.length == 4) rawOctal[0].digitToIntOrNull() ?: 0 else 0)
+    }
+    val triOctal = if (rawOctal.length == 4) rawOctal.substring(1) else rawOctal
+    val uDigit = triOctal[0].toString().toIntOrNull() ?: 6
+    val gDigit = triOctal[1].toString().toIntOrNull() ?: 4
+    val oDigit = triOctal[2].toString().toIntOrNull() ?: 4
 
     var ur by remember { mutableStateOf((uDigit and 4) != 0) }
     var uw by remember { mutableStateOf((uDigit and 2) != 0) }
@@ -3162,7 +3498,8 @@ fun PermissionEditDialog(
             val u = (if (ur) 4 else 0) + (if (uw) 2 else 0) + (if (ux) 1 else 0)
             val g = (if (gr) 4 else 0) + (if (gw) 2 else 0) + (if (gx) 1 else 0)
             val o = (if (or) 4 else 0) + (if (ow) 2 else 0) + (if (ox) 1 else 0)
-            "$u$g$o".toIntOrNull() ?: 644
+            val str = if (specialBit > 0) "$specialBit$u$g$o" else "$u$g$o"
+            str.toIntOrNull() ?: 644
         }
     }
 
@@ -3194,12 +3531,19 @@ fun PermissionEditDialog(
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Default.Close, contentDescription = "إغلاق")
                     }
-                    Text(
-                        text = "تفاصيل وصلاحيات الملف 📝",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(
+                            text = "تفاصيل وصلاحيات chmod 📝",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "التنفيذ عبر: ${activeBackend.labelAr}",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -3234,6 +3578,41 @@ fun PermissionEditDialog(
                     }
                 }
 
+                if (activeBackend == FsExecutionBackend.STANDARD_IO && onRequestShizuku != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            OutlinedButton(
+                                onClick = onRequestShizuku,
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("permission_dialog_grant_shizuku_button")
+                            ) {
+                                Text("تفعيل Shizuku", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "وضع المستخدم العادي قد يمنع تعديل ملفات النظام؛ فعّل Shizuku للتنفيذ الكامل.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.End,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(14.dp))
 
                 // Owners Inputs Row (Owner : Group)
@@ -3246,15 +3625,19 @@ fun PermissionEditDialog(
                         onValueChange = { groupState = it },
                         label = { Text("المجموعة (Group)") },
                         singleLine = true,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("permission_dialog_group_input")
                     )
-                    
+
                     OutlinedTextField(
                         value = ownerState,
                         onValueChange = { ownerState = it },
                         label = { Text("المالك (Owner)") },
                         singleLine = true,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("permission_dialog_owner_input")
                     )
                 }
 
@@ -3333,19 +3716,20 @@ fun PermissionEditDialog(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     val presets = listOf(
-                        Pair("0777", listOf(true, true, true, true, true, true, true, true, true)),
-                        Pair("0755", listOf(true, true, true, true, false, true, true, false, true)),
-                        Pair("0644", listOf(true, true, false, true, false, false, true, false, false)),
-                        Pair("4755 (روت)", listOf(true, true, true, true, false, true, true, false, true))
+                        Triple("0777", 0, listOf(true, true, true, true, true, true, true, true, true)),
+                        Triple("0755", 0, listOf(true, true, true, true, false, true, true, false, true)),
+                        Triple("0644", 0, listOf(true, true, false, true, false, false, true, false, false)),
+                        Triple("4755 (SUID)", 4, listOf(true, true, true, true, false, true, true, false, true))
                     )
 
-                    presets.forEach { (label, config) ->
+                    presets.forEach { (label, spBit, config) ->
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             shape = RoundedCornerShape(6.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .clickable {
+                                    specialBit = spBit
                                     ur = config[0]
                                     uw = config[1]
                                     ux = config[2]
@@ -3385,7 +3769,8 @@ fun PermissionEditDialog(
                         Spacer(modifier = Modifier.width(8.dp))
                         Checkbox(
                             checked = applyRecursivelyState,
-                            onCheckedChange = { applyRecursivelyState = it }
+                            onCheckedChange = { applyRecursivelyState = it },
+                            modifier = Modifier.testTag("permission_dialog_recursive_checkbox")
                         )
                     }
                 }
@@ -3419,7 +3804,8 @@ fun PermissionEditDialog(
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .height(46.dp)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("permission_dialog_delete_button")
                     ) {
                         Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
@@ -3434,7 +3820,8 @@ fun PermissionEditDialog(
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .weight(1.3f)
-                                .height(46.dp)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("permission_dialog_edit_button")
                         ) {
                             Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
@@ -3449,7 +3836,8 @@ fun PermissionEditDialog(
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
                             .weight(1.5f)
-                            .height(46.dp)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("permission_dialog_save_button")
                     ) {
                         Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
@@ -4360,6 +4748,86 @@ fun SavedModsScreen(
 
 // ==================== TRANSLATOR ====================
 object Translator {
+    private const val AUTHOR_CREDIT_AR = "مستور الحربي by mastoor alharbi"
+    private const val AUTHOR_CREDIT_GLOBAL = "by mastoor alharbi"
+
+    private val enStrings = mapOf(
+        "app_name" to "toolsSA",
+        "tab_dashboard" to "Home",
+        "tab_explorer" to "Explorer",
+        "tab_launch_root" to "Launch Root",
+        "tab_kernel_tuner" to "Kernel Tuner",
+        "tab_app_manager" to "App Manager",
+        "tab_mt_manager" to "MT Manager",
+        "tab_apk_studio" to "APK Studio",
+        "tab_root" to "Root Inject",
+        "tab_flash" to "Flash Zips",
+        "tab_mods" to "Saved Mods",
+        "tab_boot_doctor" to "Boot Doctor 🩺",
+        "tab_adb" to "ADB Commands ⚡",
+        "tab_terminal" to "Terminal 💻",
+        "tab_verbose_logs" to "Verbose Logs 📊",
+        "tab_rom_reclaim" to "ROM Storage ⚡",
+        "tab_python" to "Python Tools",
+        "tab_settings" to "Settings & About",
+        "app_lang" to "App Language",
+        "select_lang" to "Choose your preferred interface language:",
+        "welcome_title" to "Advanced Android ROM Kitchen 🚀",
+        "welcome_desc" to "Welcome to the Android ROM control and system file editor. Unpack ROMs, inject Magisk root, and customize permissions effortlessly.",
+        "default_rom" to "Smart Template ROM",
+        "load_rom" to "Load ROM ZIP",
+        "export_rom" to "Build & Export ROM ZIP 📦",
+        "rom_info_title" to "Current ROM Info 📦",
+        "rom_name" to "ROM Name:",
+        "rom_version" to "Version:",
+        "rom_arch" to "Architecture:",
+        "rom_modified" to "Last Modified:",
+        "rom_sys_size" to "System Size:",
+        "quick_stats" to "Quick ROM Stats 📊",
+        "total_files" to "Total System Files:",
+        "total_folders" to "Total Folders:",
+        "root_status" to "Root Status:",
+        "root_injected" to "Root Injected",
+        "root_none" to "Not Rooted",
+        "no_rom_loaded" to "No ROM loaded yet!",
+        "no_rom_loaded_desc" to "Generate a smart template ROM or pick a ZIP file from your device to get started.",
+        "explorer_title" to "File Explorer & Permissions 📂",
+        "search_placeholder" to "Search system files...",
+        "current_path" to "Current Directory:",
+        "create_new" to "Create New File/Folder",
+        "permissions_title" to "File Permissions & Attributes 🛡️",
+        "file_name" to "File Name:",
+        "full_path" to "Full Path:",
+        "current_permissions" to "Current Permissions:",
+        "status_saving" to "Processing...",
+        "status_saving_desc" to "Applying changes and writing files safely...",
+        "mods_title" to "Saved Mods Library 💾",
+        "mods_desc" to "Save and reapply custom ROM configurations and root patches anytime.",
+        "save_current_mod" to "Save Current Configuration",
+        "no_mods_saved" to "No saved mods yet",
+        "no_mods_desc" to "Customize a ROM and save it here for instant one-tap reuse.",
+        "delete_mod" to "Delete Mod",
+        "apply_mod" to "Apply Mod",
+        "save_mod_dialog_title" to "Save ROM Mod",
+        "save_mod_dialog_desc" to "Enter a name and description for this reusable configuration.",
+        "mod_name_label" to "Mod Name",
+        "mod_desc_label" to "Description",
+        "cancel" to "Cancel",
+        "save" to "Save",
+        "custom_flashable_mod" to "Custom Flashable ZIP",
+        "share_app" to "Share App 📤",
+        "share_app_desc" to "Export and share this app's APK directly to install on any Android device without redownloading.",
+        "share_app_btn" to "Share & Export APK ⚡",
+        "share_app_preparing" to "Preparing app APK for sharing...",
+        "share_app_success" to "APK ready to share!",
+        "developer_label" to "Developed",
+        "developer_name" to AUTHOR_CREDIT_GLOBAL,
+        "about_app_name" to "toolsSA",
+        "about_version" to "Version 2.5",
+        "about_desc" to "A complete professional toolkit for Android ROM editing, APK/Hex binary patching, full permission control, and one-tap root injection.",
+        "copyright" to "Copyright © 2026 $AUTHOR_CREDIT_GLOBAL"
+    )
+
     private val translations = mapOf(
         "ar" to mapOf(
             "app_name" to "toolsSA",
@@ -4368,13 +4836,20 @@ object Translator {
             "tab_launch_root" to "Launch Root",
             "tab_kernel_tuner" to "تخصيص الكيرنال",
             "tab_app_manager" to "مدير التطبيقات",
+            "tab_mt_manager" to "مدير MT",
+            "tab_apk_studio" to "تعديل APK",
             "tab_root" to "حقن الروت",
             "tab_flash" to "تثبيت حزم",
+            "tab_mods" to "التعديلات المحفوظة",
             "tab_python" to "أدوات بايثون",
             "tab_settings" to "الإعدادات وحول",
             "tab_boot_doctor" to "طبيب البوت 🩺",
             "tab_adb" to "أوامر ADB ⚡",
             "tab_terminal" to "الطرفية Terminal 💻",
+            "tab_verbose_logs" to "السجل التحليلي 📊",
+            "tab_rom_reclaim" to "تقليص الروم ونقل التطبيقات",
+            "app_lang" to "لغة التطبيق",
+            "select_lang" to "اختر لغة واجهة التطبيق المفضلة:",
             "welcome_title" to "مطبخ روم أندرويد المطور 🚀",
             "welcome_desc" to "أهلاً بك في منصة التحكم بالرومات وتعديل ملفات النظام. يمكنك تفريغ الروم وحقن روت Magisk وتخصيص صلاحيات الملفات بالكامل.",
             "default_rom" to "روم افتراضي ذكي",
@@ -4401,18 +4876,115 @@ object Translator {
             "permissions_title" to "تعديل صلاحيات وميزات الملف 🛡️",
             "file_name" to "اسم الملف:",
             "full_path" to "المسار الكامل:",
-            "current_permissions" to "当免权限:",
+            "current_permissions" to "الصلاحيات الحالية:",
+            "status_saving" to "جاري التنفيذ...",
+            "status_saving_desc" to "جاري حفظ وتطبيق التعديلات بأمان...",
+            "mods_title" to "مكتبة التعديلات المحفوظة 💾",
+            "mods_desc" to "احفظ إعدادات الروم وحزم التعديل لإعادة تطبيقها بضغطة زر.",
+            "save_current_mod" to "حفظ الإعداد الحالي",
+            "no_mods_saved" to "لا توجد تعديلات محفوظة",
+            "no_mods_desc" to "قم بتخصيص روم وحفظه هنا لاستخدامه لاحقاً بسهولة.",
+            "delete_mod" to "حذف التعديل",
+            "apply_mod" to "تطبيق التعديل",
+            "save_mod_dialog_title" to "حفظ تعديل جديد",
+            "save_mod_dialog_desc" to "أدخل اسماً ووصفاً لحفظ هذا التعديل في المكتبة.",
+            "mod_name_label" to "اسم التعديل",
+            "mod_desc_label" to "وصف التعديل",
+            "cancel" to "إلغاء",
+            "save" to "حفظ",
+            "custom_flashable_mod" to "حزمة تعديل مخصصة ZIP",
             "share_app" to "مشاركة التطبيق 📤",
             "share_app_desc" to "تصدير ومشاركة ملف الـ APK الخاص بهذا التطبيق وتثبيته مباشرة على أي جهاز أندرويد آخر دون الحاجة لتحميله مجدداً عبر الإنترنت.",
             "share_app_btn" to "مشاركة وتصدير التطبيق ⚡",
             "share_app_preparing" to "جاري تحضير ملف الـ APK الخاص بالتطبيق لمشاركته...",
             "share_app_success" to "تم تحضير الملف بنجاح!",
             "developer_label" to "تم التطوير بواسطة",
-            "developer_name" to "مستور الحربي by mastoor alharbi",
+            "developer_name" to AUTHOR_CREDIT_AR,
             "about_app_name" to "toolsSA",
             "about_version" to "الإصدار 2.5",
             "about_desc" to "أداة متكاملة واحترافية مخصصة لتعديل وحقن رومات الأندرويد، وتخصيص الصلاحيات بالكامل، وحقن الروت بنقرة واحدة.",
-            "copyright" to "حقوق الطبع محفوظة © 2026 مستور الحربي by mastoor alharbi"
+            "copyright" to "حقوق الطبع محفوظة © 2026 $AUTHOR_CREDIT_AR"
+        ),
+        "en" to enStrings,
+        "es" to enStrings + mapOf(
+            "tab_dashboard" to "Inicio",
+            "tab_explorer" to "Explorador",
+            "tab_settings" to "Ajustes y Acerca de",
+            "app_lang" to "Idioma de la aplicación",
+            "select_lang" to "Elige tu idioma preferido:",
+            "share_app" to "Compartir aplicación 📤",
+            "share_app_desc" to "Exporta y comparte el APK de esta aplicación para instalarlo en cualquier otro dispositivo Android.",
+            "share_app_btn" to "Compartir y exportar APK ⚡",
+            "share_app_preparing" to "Preparando el archivo APK...",
+            "developer_label" to "Desarrollado",
+            "developer_name" to AUTHOR_CREDIT_GLOBAL,
+            "about_version" to "Versión 2.5",
+            "about_desc" to "Herramienta profesional todo en uno para editar ROMs Android, modificar APK/Hex, gestionar permisos e inyectar root.",
+            "copyright" to "Derechos reservados © 2026 $AUTHOR_CREDIT_GLOBAL"
+        ),
+        "fr" to enStrings + mapOf(
+            "tab_dashboard" to "Accueil",
+            "tab_explorer" to "Explorateur",
+            "tab_settings" to "Paramètres & À propos",
+            "app_lang" to "Langue de l'application",
+            "select_lang" to "Choisissez votre langue préférée :",
+            "share_app" to "Partager l'application 📤",
+            "share_app_desc" to "Exportez et partagez l'APK de cette application pour l'installer sur tout autre appareil Android.",
+            "share_app_btn" to "Partager et exporter l'APK ⚡",
+            "share_app_preparing" to "Préparation de l'APK...",
+            "developer_label" to "Développé",
+            "developer_name" to AUTHOR_CREDIT_GLOBAL,
+            "about_version" to "Version 2.5",
+            "about_desc" to "Boîte à outils professionnelle complète pour l'édition de ROM Android, la modification APK/Hex et l'injection root.",
+            "copyright" to "Tous droits réservés © 2026 $AUTHOR_CREDIT_GLOBAL"
+        ),
+        "de" to enStrings + mapOf(
+            "tab_dashboard" to "Startseite",
+            "tab_explorer" to "Explorer",
+            "tab_settings" to "Einstellungen & Über",
+            "app_lang" to "App-Sprache",
+            "select_lang" to "Wählen Sie Ihre bevorzugte Sprache:",
+            "share_app" to "App teilen 📤",
+            "share_app_desc" to "Exportieren und teilen Sie diese APK-Datei, um sie direkt auf einem anderen Android-Gerät zu installieren.",
+            "share_app_btn" to "APK teilen & exportieren ⚡",
+            "share_app_preparing" to "APK-Datei wird vorbereitet...",
+            "developer_label" to "Entwickelt",
+            "developer_name" to AUTHOR_CREDIT_GLOBAL,
+            "about_version" to "Version 2.5",
+            "about_desc" to "Professionelles Komplettpaket für Android-ROM-Bearbeitung, APK/Hex-Modifikation, Berechtigungen und Root-Injektion.",
+            "copyright" to "Urheberrecht © 2026 $AUTHOR_CREDIT_GLOBAL"
+        ),
+        "zh" to enStrings + mapOf(
+            "tab_dashboard" to "首页",
+            "tab_explorer" to "文件管理",
+            "tab_settings" to "设置与关于",
+            "app_lang" to "应用语言",
+            "select_lang" to "选择您偏好的界面语言：",
+            "share_app" to "分享应用 📤",
+            "share_app_desc" to "直接导出并分享此应用的 APK 安装包到其他 Android 设备，无需重新下载。",
+            "share_app_btn" to "分享并导出 APK ⚡",
+            "share_app_preparing" to "正在准备 APK 安装包...",
+            "developer_label" to "开发者",
+            "developer_name" to AUTHOR_CREDIT_GLOBAL,
+            "about_version" to "版本 2.5",
+            "about_desc" to "集 Android ROM 编辑、APK/十六进制修改、权限管理与一键 Root 注入于一体的专业工具箱。",
+            "copyright" to "版权所有 © 2026 $AUTHOR_CREDIT_GLOBAL"
+        ),
+        "tr" to enStrings + mapOf(
+            "tab_dashboard" to "Ana Sayfa",
+            "tab_explorer" to "Dosya Gezgini",
+            "tab_settings" to "Ayarlar ve Hakkında",
+            "app_lang" to "Uygulama Dili",
+            "select_lang" to "Tercih ettiğiniz arayüz dilini seçin:",
+            "share_app" to "Uygulamayı Paylaş 📤",
+            "share_app_desc" to "Bu uygulamanın APK dosyasını dışa aktarıp diğer Android cihazlara doğrudan kurmak için paylaşın.",
+            "share_app_btn" to "APK Paylaş ve Dışa Aktar ⚡",
+            "share_app_preparing" to "APK dosyası hazırlanıyor...",
+            "developer_label" to "Geliştirici",
+            "developer_name" to AUTHOR_CREDIT_GLOBAL,
+            "about_version" to "Sürüm 2.5",
+            "about_desc" to "Android ROM düzenleme, APK/Hex düzenleme, izin yönetimi ve tek dokunuşla Root ekleme için profesyonel araç seti.",
+            "copyright" to "Telif Hakkı © 2026 $AUTHOR_CREDIT_GLOBAL"
         )
     )
 
@@ -4420,295 +4992,830 @@ object Translator {
         if (key == "tab_launch_root") return "Launch Root"
         if (key == "tab_kernel_tuner" && lang != "ar") return "Kernel Tuner"
         if (key == "tab_app_manager" && lang != "ar") return "App Manager"
+        if (key == "tab_mt_manager" && lang != "ar") return "MT Manager"
         if (key == "app_name" || key == "about_app_name") return "toolsSA"
-        return translations[lang]?.get(key) ?: translations["en"]?.get(key) ?: key
+        return translations[lang]?.get(key)
+            ?: translations["en"]?.get(key)
+            ?: translations["ar"]?.get(key)
+            ?: key
     }
 }
 
-// ==================== PYTHON TOOLS SCREEN ====================
+// ==================== PYTHON TOOLS SCREEN (LINUX PYTHON TERMINAL) ====================
 @Composable
-fun PythonToolsScreen(viewModel: RomViewModel) {
+fun PythonToolsScreen(viewModel: RomViewModel, appLanguage: String = "ar") {
+    val context = LocalContext.current
+    val isRtl = appLanguage == "ar"
     val pythonScripts by viewModel.pythonScripts.collectAsStateWithLifecycle()
     val selectedScript by viewModel.selectedPythonScript.collectAsStateWithLifecycle()
     val terminalLogs by viewModel.pythonTerminalLogs.collectAsStateWithLifecycle()
+    val currentDir by viewModel.pythonCurrentDir.collectAsStateWithLifecycle()
+    val commandHistory by viewModel.pythonCommandHistory.collectAsStateWithLifecycle()
     val isExecuting by viewModel.isPythonExecuting.collectAsStateWithLifecycle()
+    val isRoot by viewModel.terminalIsRoot.collectAsStateWithLifecycle()
+    val shizukuStatus by viewModel.shizukuStatus.collectAsStateWithLifecycle()
 
-    var activeSubTab by remember { mutableStateOf(0) } // 0: Executor, 1: Img Installer, 2: Rom Doctor, 3: Guide
+    var activeSubTab by remember { mutableStateOf(0) } // 0: Linux Python TTY, 1: Img Installer, 2: Rom Doctor, 3: Guide
+    var isTerminalExpanded by remember { mutableStateOf(false) }
+    var showCodeEditor by remember { mutableStateOf(false) }
+    var editableCode by remember(selectedScript.id) { mutableStateOf(selectedScript.code) }
+    var commandInput by remember { mutableStateOf(TextFieldValue("")) }
+    var historyCursor by remember { mutableStateOf(-1) }
+    val listState = rememberLazyListState()
+
+    val isShizukuReady = shizukuStatus.isBinderAlive && shizukuStatus.hasPermission
+    val isShizukuUid0 = isShizukuReady && shizukuStatus.uid == 0
+
+    fun copyToClipboard(text: String, notice: String) {
+        if (text.isBlank()) return
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("Python Terminal", text))
+        Toast.makeText(context, notice, Toast.LENGTH_SHORT).show()
+    }
+
+    fun pasteFromClipboardIntoInput() {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val clip = cm.primaryClip
+        val clipText = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+        if (clipText.isNullOrEmpty()) {
+            Toast.makeText(context, if (isRtl) "الحافظة فارغة" else "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val currentText = commandInput.text
+        val start = commandInput.selection.min.coerceIn(0, currentText.length)
+        val end = commandInput.selection.max.coerceIn(0, currentText.length)
+        val cleanPaste = clipText.replace("\r", "").replace("\n", " ")
+        val updated = buildString {
+            append(currentText.substring(0, start))
+            append(cleanPaste)
+            append(currentText.substring(end))
+        }
+        val newCursor = (start + cleanPaste.length).coerceIn(0, updated.length)
+        commandInput = TextFieldValue(text = updated, selection = TextRange(newCursor))
+        historyCursor = -1
+    }
+
+    LaunchedEffect(terminalLogs.size) {
+        if (terminalLogs.isNotEmpty() && activeSubTab == 0) {
+            listState.animateScrollToItem(terminalLogs.lastIndex)
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp)
+            .background(if (activeSubTab == 0) Color(0xFF070A0F) else MaterialTheme.colorScheme.background)
+            .padding(
+                horizontal = if (activeSubTab == 0) 6.dp else 12.dp,
+                vertical = if (activeSubTab == 0) 2.dp else 6.dp
+            )
+            .testTag("python_tools_screen")
     ) {
-        // Sub Tabs Selector (Executor vs Img Installer vs Rom Doctor vs Guide)
-        ScrollableTabRow(
-            selectedTabIndex = activeSubTab,
-            containerColor = Color.Transparent,
-            contentColor = MaterialTheme.colorScheme.primary,
-            edgePadding = 0.dp,
-            divider = {},
-            modifier = Modifier.padding(bottom = 12.dp)
-        ) {
-            Tab(
-                selected = activeSubTab == 0,
-                onClick = { activeSubTab = 0 },
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("تشغيل الكود 🐍", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+        // Ultra-compact top bar lifted cleanly to top (hidden in Fullscreen Expand mode on TTY tab)
+        if (!(activeSubTab == 0 && isTerminalExpanded)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = if (activeSubTab == 0) Color(0xFF111827) else MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, if (activeSubTab == 0) Color(0xFF1F2937) else MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        val subTabs = listOf(
+                            Triple(0, if (isRtl) "الطرفية 🐍" else "Py TTY", "python_subtab_tty"),
+                            Triple(1, if (isRtl) "صور IMG" else "IMG", "python_subtab_img"),
+                            Triple(2, if (isRtl) "طبيب" else "Doctor", "python_subtab_doctor"),
+                            Triple(3, if (isRtl) "دليل" else "Guide", "python_subtab_guide")
+                        )
+                        subTabs.forEach { (idx, label, tag) ->
+                            val selected = activeSubTab == idx
+                            Surface(
+                                color = if (selected) Color(0xFF16A34A).copy(alpha = 0.24f) else Color.Transparent,
+                                border = if (selected) BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.55f)) else null,
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(28.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { activeSubTab = idx }
+                                    .testTag(tag)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = when {
+                                            selected -> Color(0xFF4ADE80)
+                                            activeSubTab == 0 -> Color(0xFF94A3B8)
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
-            )
-            Tab(
-                selected = activeSubTab == 1,
-                onClick = { activeSubTab = 1 },
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("تثبيت صور IMG 💾", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+
+                // Shizuku + Root status pill directly in top bar
+                val privBg = when {
+                    isShizukuReady && isRoot -> Color(0xFF064E3B)
+                    isRoot -> Color(0xFF7F1D1D)
+                    isShizukuReady -> Color(0xFF0C4A6E)
+                    else -> Color(0xFF1E293B)
+                }
+                val privBorder = when {
+                    isShizukuReady && isRoot -> Color(0xFF10B981)
+                    isRoot -> Color(0xFFEF4444)
+                    isShizukuReady -> Color(0xFF38BDF8)
+                    else -> Color(0xFFF59E0B)
+                }
+                val privLabel = when {
+                    isShizukuUid0 && isRoot -> "Shizuku #"
+                    isShizukuReady -> "Shizuku"
+                    isRoot -> "Root #"
+                    else -> "Shizuku"
+                }
+                Surface(
+                    color = privBg,
+                    border = BorderStroke(1.dp, privBorder.copy(alpha = 0.7f)),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .height(30.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            if (isRoot && !isShizukuReady) {
+                                viewModel.toggleTerminalPrivilegeMode()
+                            } else {
+                                viewModel.activateShizukuInTerminal()
+                            }
+                        }
+                        .testTag("python_terminal_shizuku_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isRoot || isShizukuReady) Icons.Default.Security else Icons.Default.AdminPanelSettings,
+                            contentDescription = "ربط Shizuku وتفعيل الروت",
+                            tint = privBorder,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = privLabel,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFF8FAFC),
+                            maxLines = 1
+                        )
                     }
                 }
-            )
-            Tab(
-                selected = activeSubTab == 2,
-                onClick = { activeSubTab = 2 },
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Shield, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("طبيب الروم 🩺", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                }
-            )
-            Tab(
-                selected = activeSubTab == 3,
-                onClick = { activeSubTab = 3 },
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("دليل بايثون 💻", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                }
-            )
+            }
         }
 
         when (activeSubTab) {
             0 -> {
-                // SUB-TAB 0: PYTHON EXECUTOR
-                Column(
+                // Quick Prompt Chips Bar (Python + Complete Missing Linux Shell Commands)
+                val pythonQuickChips = listOf(
+                    Triple("python3 --version", "py3 -V", false),
+                    Triple("pip list", "pip list", false),
+                    Triple("python3 -c \"print(os.getcwd())\"", "py3 -c", true),
+                    Triple("scripts", "scripts", false),
+                    Triple("shizuku", "shizuku", false),
+                    Triple("su", "su #", false),
+                    Triple("id", "id", false),
+                    Triple("whoami", "whoami", false),
+                    Triple("ls -la", "ls -la", false),
+                    Triple("cd /proc", "cd /proc", false),
+                    Triple("cd ..", "cd ..", false),
+                    Triple("pwd", "pwd", false),
+                    Triple("cat ", "cat ...", true),
+                    Triple("uname -a", "uname -a", false),
+                    Triple("ps -A", "ps -A", false),
+                    Triple("env", "env", false),
+                    Triple("getprop", "getprop", false),
+                    Triple("df -h", "df -h", false),
+                    Triple("free -h", "free -h", false),
+                    Triple("pip install ", "pip install", true),
+                    Triple("which python3", "which py3", false),
+                    Triple("history", "history", false),
+                    Triple("help", "help", false),
+                    Triple("exit", "exit", false),
+                    Triple("clear", "clear", false)
+                )
+
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState())
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Interactive Console Output Panel (Hacker terminal style)
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF09090B)),
-                        border = BorderStroke(1.dp, Color(0xFF27272A)),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(180.dp)
-                    ) {
-                        Column(
+                    pythonQuickChips.forEach { (cmd, label, prefillOnly) ->
+                        Surface(
+                            color = Color(0xFF111827),
+                            border = BorderStroke(
+                                1.dp,
+                                when {
+                                    cmd == "shizuku" || cmd == "su" -> Color(0xFF22C55E).copy(alpha = 0.45f)
+                                    cmd.startsWith("python") || cmd.startsWith("pip") || cmd == "scripts" -> Color(0xFF38BDF8).copy(alpha = 0.45f)
+                                    else -> Color(0xFF1E293B)
+                                }
+                            ),
+                            shape = RoundedCornerShape(6.dp),
                             modifier = Modifier
-                                .fillMaxSize()
-                                .padding(12.dp)
+                                .height(24.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    if (prefillOnly) {
+                                        val insertText = if (cmd == "python3 -c \"print(os.getcwd())\"") "python3 -c \"\"" else cmd
+                                        val cursorPos = if (cmd == "python3 -c \"print(os.getcwd())\"") insertText.length - 1 else insertText.length
+                                        commandInput = TextFieldValue(insertText, TextRange(cursorPos))
+                                    } else {
+                                        viewModel.runPythonTerminalCommand(cmd)
+                                    }
+                                }
                         ) {
-                            // Terminal Header
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 8.dp)
                             ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Box(modifier = Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(Color(0xFFEF4444)))
-                                    Box(modifier = Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(Color(0xFFF59E0B)))
-                                    Box(modifier = Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(Color(0xFF10B981)))
+                                Text(
+                                    text = label,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = when {
+                                        cmd == "shizuku" || cmd == "su" -> Color(0xFF4ADE80)
+                                        cmd.startsWith("python") || cmd.startsWith("pip") || cmd == "scripts" -> Color(0xFF38BDF8)
+                                        cmd == "clear" -> Color(0xFFF87171)
+                                        else -> Color(0xFFCBD5E1)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Enlarged Linux-Styled Python Terminal Viewport (fills screen & supports Expand/Fullscreen)
+                Surface(
+                    color = Color(0xFF0A0E14),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isRoot) Color(0xFF22C55E).copy(alpha = 0.5f) else Color(0xFF1E293B)
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(bottom = 4.dp)
+                        .testTag("python_terminal_viewport")
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        // Slim Linux Window Chrome
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF11161F))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(modifier = Modifier.size(7.dp).clip(RoundedCornerShape(50)).background(Color(0xFFFF5F56)))
+                                Box(modifier = Modifier.size(7.dp).clip(RoundedCornerShape(50)).background(Color(0xFFFFBD2E)))
+                                Box(modifier = Modifier.size(7.dp).clip(RoundedCornerShape(50)).background(Color(0xFF27C93F)))
+                                Spacer(Modifier.width(3.dp))
+                                val hostUser = when {
+                                    isRoot -> "root@py-linux"
+                                    isShizukuReady -> "shizuku@py-linux"
+                                    else -> "user@py-linux"
                                 }
                                 Text(
-                                    text = "بايثون الطرفية (Python Terminal)",
-                                    fontSize = 11.sp,
+                                    text = "$hostUser:$currentDir [py3.12]",
+                                    fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    color = Color(0xFF71717A)
+                                    color = Color(0xFF94A3B8),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
 
-                            Divider(color = Color(0xFF27272A), modifier = Modifier.padding(vertical = 8.dp))
-
-                            // Terminal Log list
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (terminalLogs.isEmpty()) {
-                                    Text(
-                                        text = "بانتظار تشغيل إحدى العمليات...\nالرجاء اختيار برنامج بايثون من الأسفل والنقر على 'تشغيل عبر بايثون'.",
-                                        color = Color(0xFF52525B),
-                                        fontSize = 12.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        textAlign = TextAlign.Right,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                } else {
-                                    LazyColumn(
-                                        modifier = Modifier.fillMaxSize(),
-                                        reverseLayout = false
-                                    ) {
-                                        items(terminalLogs) { log ->
-                                            Text(
-                                                text = log,
-                                                color = if (log.startsWith("[-]")) Color(0xFFEF4444) 
-                                                       else if (log.startsWith("[+]")) Color(0xFF22C55E)
-                                                       else if (log.startsWith("[*]")) Color(0xFF3B82F6)
-                                                       else Color(0xFFE4E4E7),
-                                                fontSize = 11.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                modifier = Modifier.padding(vertical = 1.dp)
+                                Text(
+                                    text = if (isTerminalExpanded) (if (isRtl) "تصغير" else "MIN") else (if (isRtl) "توسيع" else "FULL"),
+                                    fontSize = 9.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF4ADE80),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(Color(0xFF16A34A).copy(alpha = 0.2f))
+                                        .clickable { isTerminalExpanded = !isTerminalExpanded }
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        .testTag("python_terminal_expand_button")
+                                )
+                                Text(
+                                    text = "COPY",
+                                    fontSize = 9.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF38BDF8),
+                                    modifier = Modifier
+                                        .clickable {
+                                            copyToClipboard(
+                                                text = terminalLogs.joinToString("\n"),
+                                                notice = if (isRtl) "تم نسخ كامل سجل بايثون" else "Copied Python logs"
                                             )
                                         }
+                                        .padding(horizontal = 3.dp, vertical = 1.dp)
+                                        .testTag("python_terminal_copy_all_button")
+                                )
+                                Text(
+                                    text = "CLS",
+                                    fontSize = 9.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFFF87171),
+                                    modifier = Modifier
+                                        .clickable { viewModel.runPythonTerminalCommand("clear") }
+                                        .padding(horizontal = 3.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
+
+                        SelectionContainer(
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                items(terminalLogs) { log ->
+                                    val isPromptLine = (log.startsWith("root@py-linux:") ||
+                                        log.startsWith("shizuku@py-linux:") ||
+                                        log.startsWith("user@py-linux:")) &&
+                                        (log.contains(" # ") || log.contains(" $ "))
+
+                                    if (isPromptLine) {
+                                        val delim = if (log.contains(" # ")) " # " else " $ "
+                                        val userHostPath = log.substringBefore(delim)
+                                        val cmdText = log.substringAfter(delim)
+                                        val userHost = userHostPath.substringBefore(":")
+                                        val pathPart = userHostPath.substringAfter(":", "/")
+                                        val userColor = if (delim == " # ") Color(0xFFF87171) else Color(0xFF4ADE80)
+
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .clickable {
+                                                    commandInput = TextFieldValue(
+                                                        text = cmdText,
+                                                        selection = TextRange(cmdText.length)
+                                                    )
+                                                    historyCursor = -1
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (isRtl) "تم إدراج الأمر: $cmdText" else "Loaded: $cmdText",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                                .padding(vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = buildAnnotatedString {
+                                                    withStyle(SpanStyle(color = userColor, fontWeight = FontWeight.Bold)) {
+                                                        append(userHost)
+                                                    }
+                                                    withStyle(SpanStyle(color = Color(0xFF94A3B8))) {
+                                                        append(":")
+                                                    }
+                                                    withStyle(SpanStyle(color = Color(0xFF60A5FA), fontWeight = FontWeight.Bold)) {
+                                                        append(pathPart)
+                                                    }
+                                                    withStyle(SpanStyle(color = Color(0xFFFBBF24), fontWeight = FontWeight.Bold)) {
+                                                        append(delim)
+                                                    }
+                                                    withStyle(SpanStyle(color = Color(0xFFF8FAFC))) {
+                                                        append(cmdText)
+                                                    }
+                                                },
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 15.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Default.ContentCopy,
+                                                contentDescription = if (isRtl) "نسخ الأمر" else "Copy command",
+                                                tint = Color(0xFF64748B),
+                                                modifier = Modifier
+                                                    .size(20.dp)
+                                                    .clickable {
+                                                        copyToClipboard(
+                                                            text = cmdText,
+                                                            notice = if (isRtl) "تم نسخ الأمر: $cmdText" else "Copied: $cmdText"
+                                                        )
+                                                    }
+                                                    .padding(3.dp)
+                                            )
+                                        }
+                                    } else {
+                                        val color = when {
+                                            log.startsWith("[+]") || log.startsWith("Python ") -> Color(0xFF4ADE80)
+                                            log.startsWith("[-]") || log.startsWith("ERROR:") || log.startsWith("bash:") ||
+                                                log.contains("Permission denied") || log.contains("ZeroDivisionError") -> Color(0xFFF87171)
+                                            log.startsWith("[*]") || log.startsWith("shizuku-bridge:") -> Color(0xFF38BDF8)
+                                            log.startsWith("[!]") || log.startsWith("WARNING:") -> Color(0xFFFBBF24)
+                                            else -> Color(0xFFD1D5DB)
+                                        }
+                                        Text(
+                                            text = log,
+                                            color = color,
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 15.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    copyToClipboard(
+                                                        text = log,
+                                                        notice = if (isRtl) "تم نسخ السطر للحافظة" else "Line copied"
+                                                    )
+                                                }
+                                                .padding(vertical = 1.dp)
+                                        )
                                     }
                                 }
                             }
                         }
                     }
+                }
 
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    // Heading
-                    Text(
-                        text = "اختر عملية بايثون لحقن الروم:",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        modifier = Modifier.padding(bottom = 8.dp)
-                    )
-
-                    // Horizontal list of Python script chips
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(bottom = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                // Interactive Writable Python & Linux Input Row (with Copy, Paste, History, Execute)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        color = if (isRoot) Color(0xFF7F1D1D).copy(alpha = 0.55f) else Color(0xFF0F172A),
+                        border = BorderStroke(1.dp, if (isRoot) Color(0xFFEF4444) else Color(0xFF38BDF8).copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.height(42.dp)
                     ) {
-                        pythonScripts.forEach { script ->
-                            val isSelected = script.id == selectedScript.id
-                            Surface(
-                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                border = BorderStroke(
-                                    1.dp, 
-                                    if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-                                ),
-                                shape = RoundedCornerShape(20.dp),
-                                modifier = Modifier
-                                    .clickable { viewModel.selectPythonScript(script) }
-                            ) {
-                                Text(
-                                    text = script.name.substringBefore(" ("),
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                                )
-                            }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 6.dp)
+                        ) {
+                            Text(
+                                text = if (isRoot) "py#" else "py>",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isRoot) Color(0xFFF87171) else Color(0xFF38BDF8)
+                            )
                         }
                     }
 
-                    // Selected script card
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Code,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = selectedScript.name,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(6.dp))
-
+                    OutlinedTextField(
+                        value = commandInput,
+                        onValueChange = {
+                            commandInput = it
+                            historyCursor = -1
+                        },
+                        placeholder = {
                             Text(
-                                text = selectedScript.description,
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                lineHeight = 18.sp
+                                text = if (isRtl) "اكتب أمر بايثون أو لينكس..." else "python3 / linux cmd...",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = Color(0xFF64748B)
                             )
+                        },
+                        textStyle = androidx.compose.ui.text.TextStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = Color(0xFFF8FAFC)
+                        ),
+                        keyboardOptions = KeyboardOptions(
+                            imeAction = ImeAction.Send,
+                            keyboardType = KeyboardType.Ascii
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                if (commandInput.text.isNotBlank()) {
+                                    viewModel.runPythonTerminalCommand(commandInput.text)
+                                    commandInput = TextFieldValue("")
+                                    historyCursor = -1
+                                }
+                            }
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("python_terminal_input"),
+                        shape = RoundedCornerShape(8.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = Color(0xFF0F172A),
+                            unfocusedContainerColor = Color(0xFF0F172A),
+                            focusedBorderColor = Color(0xFF38BDF8),
+                            unfocusedBorderColor = Color(0xFF1E293B),
+                            cursorColor = Color(0xFF4ADE80)
+                        ),
+                        singleLine = true
+                    )
 
-                            Spacer(modifier = Modifier.height(14.dp))
-
-                            // Python Code Viewer Card
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = Color(0xFF18181B)),
-                                border = BorderStroke(1.dp, Color(0xFF27272A)),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(180.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .verticalScroll(rememberScrollState())
-                                        .horizontalScroll(rememberScrollState())
-                                        .padding(12.dp)
-                                ) {
-                                    Text(
-                                        text = selectedScript.code,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = Color(0xFFA1A1AA)
+                    // Copy Input / Last Command
+                    Surface(
+                        color = Color(0xFF111827),
+                        border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .size(width = 32.dp, height = 42.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                val selectedText = if (!commandInput.selection.collapsed) {
+                                    commandInput.text.substring(
+                                        commandInput.selection.min.coerceIn(0, commandInput.text.length),
+                                        commandInput.selection.max.coerceIn(0, commandInput.text.length)
                                     )
+                                } else {
+                                    commandInput.text.ifBlank { commandHistory.lastOrNull().orEmpty() }
+                                }
+                                if (selectedText.isNotBlank()) {
+                                    copyToClipboard(
+                                        text = selectedText,
+                                        notice = if (isRtl) "تم نسخ الأمر: $selectedText" else "Copied command"
+                                    )
+                                } else {
+                                    Toast.makeText(context, if (isRtl) "لا يوجد أمر للنسخ" else "Nothing to copy", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .testTag("python_terminal_copy_input_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.ContentCopy,
+                                contentDescription = if (isRtl) "نسخ الأمر" else "Copy",
+                                tint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+
+                    // Paste Clipboard
+                    Surface(
+                        color = Color(0xFF111827),
+                        border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .size(width = 32.dp, height = 42.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { pasteFromClipboardIntoInput() }
+                            .testTag("python_terminal_paste_input_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.ContentPaste,
+                                contentDescription = if (isRtl) "لصق" else "Paste",
+                                tint = Color(0xFF4ADE80),
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+
+                    // History Recall ↑
+                    Surface(
+                        color = Color(0xFF111827),
+                        border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .size(width = 32.dp, height = 42.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = commandHistory.isNotEmpty()) {
+                                if (commandHistory.isNotEmpty()) {
+                                    val nextIdx = if (historyCursor == -1) commandHistory.lastIndex else (historyCursor - 1).coerceAtLeast(0)
+                                    historyCursor = nextIdx
+                                    val histCmd = commandHistory[nextIdx]
+                                    commandInput = TextFieldValue(histCmd, TextRange(histCmd.length))
+                                }
+                            }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowUp,
+                                contentDescription = "الأمر السابق",
+                                tint = if (commandHistory.isNotEmpty()) Color(0xFF94A3B8) else Color(0xFF334155),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    // Execute Button
+                    Button(
+                        onClick = {
+                            if (commandInput.text.isNotBlank()) {
+                                viewModel.runPythonTerminalCommand(commandInput.text)
+                                commandInput = TextFieldValue("")
+                                historyCursor = -1
+                            }
+                        },
+                        enabled = !isExecuting,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF16A34A),
+                            contentColor = Color(0xFFFFFFFF)
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .height(42.dp)
+                            .testTag("python_terminal_run_button")
+                    ) {
+                        if (isExecuting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                color = Color.White,
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = if (isRtl) "تنفيذ" else "Run",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Compact Script Bar & Toggleable Code Editor (collapsed automatically in Fullscreen Expand mode)
+                if (!isTerminalExpanded) {
+                    Surface(
+                        color = Color(0xFF0F172A),
+                        border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 2.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    pythonScripts.forEach { script ->
+                                        val isSelected = script.id == selectedScript.id
+                                        Surface(
+                                            color = if (isSelected) Color(0xFF16A34A).copy(alpha = 0.28f) else Color(0xFF1E293B),
+                                            border = BorderStroke(1.dp, if (isSelected) Color(0xFF22C55E) else Color(0xFF334155)),
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier
+                                                .height(28.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    viewModel.selectPythonScript(script)
+                                                    editableCode = script.code
+                                                }
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier.padding(horizontal = 8.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${script.id}.py",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (isSelected) Color(0xFF4ADE80) else Color(0xFFCBD5E1),
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Surface(
+                                    color = if (showCodeEditor) Color(0xFF0C4A6E) else Color(0xFF1E293B),
+                                    border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.5f)),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier
+                                        .height(28.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { showCodeEditor = !showCodeEditor }
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 8.dp)
+                                    ) {
+                                        Text(
+                                            text = if (showCodeEditor) (if (isRtl) "إخفاء الكود" else "Hide") else (if (isRtl) "الكود ✎" else "Code ✎"),
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF38BDF8)
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    color = Color(0xFF16A34A),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier
+                                        .height(28.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable(enabled = !isExecuting) {
+                                            if (showCodeEditor && editableCode.trim() != selectedScript.code.trim()) {
+                                                viewModel.runCustomPythonCode(editableCode, "${selectedScript.id}.py")
+                                            } else {
+                                                viewModel.runPythonScript(selectedScript.id, clearBeforeRun = false)
+                                            }
+                                        }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PlayArrow,
+                                            contentDescription = "تشغيل السكربت",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = if (isRtl) "تشغيل" else "Run",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                    }
                                 }
                             }
 
-                            Spacer(modifier = Modifier.height(16.dp))
-
-                            // Run Button
-                            Button(
-                                onClick = { viewModel.runPythonScript(selectedScript.id) },
-                                enabled = !isExecuting,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.primary,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                            ) {
-                                if (isExecuting) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(20.dp),
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                        strokeWidth = 2.dp
+                            if (showCodeEditor) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = selectedScript.description,
+                                    fontSize = 10.sp,
+                                    color = Color(0xFF94A3B8),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                OutlinedTextField(
+                                    value = editableCode,
+                                    onValueChange = { editableCode = it },
+                                    textStyle = androidx.compose.ui.text.TextStyle(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.5.sp,
+                                        color = Color(0xFFE2E8F0)
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(110.dp),
+                                    shape = RoundedCornerShape(6.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedContainerColor = Color(0xFF090D16),
+                                        unfocusedContainerColor = Color(0xFF090D16),
+                                        focusedBorderColor = Color(0xFF38BDF8),
+                                        unfocusedBorderColor = Color(0xFF1E293B)
                                     )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text("جاري معالجة الكود وحقن الروم...", fontWeight = FontWeight.Bold)
-                                } else {
-                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("تشغيل البرنامج عبر مفسر بايثون 🐍", fontWeight = FontWeight.Bold)
-                                }
+                                )
                             }
                         }
                     }
@@ -7006,99 +8113,213 @@ fun AdbScreen(viewModel: RomViewModel, appLanguage: String) {
     }
 }
 
-// ==================== TERMINAL EMULATOR SCREEN ====================
+// ==================== TERMINAL EMULATOR SCREEN (LINUX / SHIZUKU LINKED) ====================
 @Composable
 fun TerminalScreen(viewModel: RomViewModel, appLanguage: String) {
-    val t = { key: String -> Translator.translate(key, appLanguage) }
+    val context = LocalContext.current
     val isRtl = appLanguage == "ar"
     val terminalLogs by viewModel.terminalLogs.collectAsStateWithLifecycle()
     val currentDir by viewModel.terminalCurrentDir.collectAsStateWithLifecycle()
     val isRoot by viewModel.terminalIsRoot.collectAsStateWithLifecycle()
+    val shizukuStatus by viewModel.shizukuStatus.collectAsStateWithLifecycle()
+    val commandHistory by viewModel.terminalCommandHistory.collectAsStateWithLifecycle()
 
-    var commandInput by remember { mutableStateOf("") }
-    var terminalMode by remember { mutableStateOf(0) } // 0: Interactive Terminal, 1: Drag & Drop Script Builder
+    var commandInput by remember { mutableStateOf(TextFieldValue("")) }
+    var historyCursor by remember { mutableStateOf(-1) }
+    var terminalMode by remember { mutableStateOf(0) } // 0: Linux Terminal, 1: Script Builder, 2: Verbose
+    val listState = rememberLazyListState()
 
-    val shortcutCommands = listOf(
-        "help" to "مساعدة ℹ️",
-        "pwd" to "المسار الحالي 📍",
-        "ls -l" to "سرد الملفات بالتفاصيل 📂",
-        "su" to "تفعيل الروت (Superuser) 👑",
-        "id" to "هوية المستخدم الحالي 🛡️",
-        "mkdir backup" to "إنشاء مجلد backup 📁",
-        "cat system/build.prop" to "قراءة ملف build.prop 📄",
-        "chmod 755 system/bin/sh" to "تعديل الصلاحيات لـ 755 🛡️",
-        "curl http://patch.magisk.me" to "تحميل حزمة magisk 📥",
-        "apt install python" to "تثبيت لغة بايثون للروم 🐍",
-        "clear" to "مسح الشاشة 🧹"
+    fun copyToClipboard(text: String, notice: String) {
+        if (text.isBlank()) return
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("Terminal Text", text))
+        Toast.makeText(context, notice, Toast.LENGTH_SHORT).show()
+    }
+
+    fun pasteFromClipboardIntoInput() {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val clip = cm.primaryClip
+        val clipText = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+        if (clipText.isNullOrEmpty()) {
+            Toast.makeText(context, if (isRtl) "الحافظة فارغة" else "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val currentText = commandInput.text
+        val start = commandInput.selection.min.coerceIn(0, currentText.length)
+        val end = commandInput.selection.max.coerceIn(0, currentText.length)
+        val cleanPaste = clipText.replace("\r", "").replace("\n", " ")
+        val updated = buildString {
+            append(currentText.substring(0, start))
+            append(cleanPaste)
+            append(currentText.substring(end))
+        }
+        val newCursor = (start + cleanPaste.length).coerceIn(0, updated.length)
+        commandInput = TextFieldValue(text = updated, selection = TextRange(newCursor))
+        historyCursor = -1
+    }
+
+    val isShizukuReady = shizukuStatus.isBinderAlive && shizukuStatus.hasPermission
+    val isShizukuUid0 = isShizukuReady && shizukuStatus.uid == 0
+
+    LaunchedEffect(terminalLogs.size) {
+        if (terminalLogs.isNotEmpty() && terminalMode == 0) {
+            listState.animateScrollToItem(terminalLogs.lastIndex)
+        }
+    }
+
+    val quickLinuxChips = listOf(
+        Triple("shizuku", "shizuku", false),
+        Triple("su", "su #", false),
+        Triple("id", "id", false),
+        Triple("whoami", "whoami", false),
+        Triple("ls -la", "ls -la", false),
+        Triple("cd /proc", "cd /proc", false),
+        Triple("cd ..", "cd ..", false),
+        Triple("pwd", "pwd", false),
+        Triple("cat ", "cat ...", true),
+        Triple("chmod ", "chmod ...", true),
+        Triple("uname -a", "uname -a", false),
+        Triple("ps -A", "ps -A", false),
+        Triple("env", "env", false),
+        Triple("getprop", "getprop", false),
+        Triple("df -h", "df -h", false),
+        Triple("free -h", "free -h", false),
+        Triple("history", "history", false),
+        Triple("help", "help", false),
+        Triple("exit", "exit", false),
+        Triple("clear", "clear", false)
     )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp)
+            .background(Color(0xFF070A0F))
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+            .testTag("linux_terminal_screen")
     ) {
-        // Quick short header
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF18181B)),
-            shape = RoundedCornerShape(12.dp),
+        // Ultra-compact top bar lifted cleanly to top: mode tabs + Shizuku privilege activator
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 10.dp)
+                .padding(bottom = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                horizontalAlignment = if (isRtl) Alignment.End else Alignment.Start
+            // Compact segmented tabs (Terminal | Scripts | Verbose)
+            Surface(
+                color = Color(0xFF111827),
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, Color(0xFF1F2937)),
+                modifier = Modifier.weight(1f)
             ) {
-                Text(
-                    text = "موجه الأوامر والطرفية Terminal Pro 💻",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFFF4F4F5)
-                )
-                Text(
-                    text = "محاكي أوامر Unix/Linux وبناء سكربتات السحب والإفلات مع التحقق من أمان الجذر.",
-                    fontSize = 11.sp,
-                    color = Color(0xFFA1A1AA)
-                )
+                Row(
+                    modifier = Modifier.padding(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    val modeTabs = listOf(
+                        Triple(0, if (isRtl) "الطرفية" else "TTY", "terminal_mode_console_tab"),
+                        Triple(1, if (isRtl) "سكربت" else "Scripts", "terminal_mode_script_builder_tab"),
+                        Triple(2, if (isRtl) "فيربوس" else "Verbose", "terminal_mode_verbose_logs_tab")
+                    )
+                    modeTabs.forEach { (idx, label, tag) ->
+                        val selected = terminalMode == idx
+                        Surface(
+                            color = if (selected) Color(0xFF16A34A).copy(alpha = 0.24f) else Color.Transparent,
+                            border = if (selected) BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.5f)) else null,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { terminalMode = idx }
+                                .testTag(tag)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = label,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) Color(0xFF4ADE80) else Color(0xFF94A3B8),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compact Shizuku + Root status & link button right in top strip
+            val privBg = when {
+                isShizukuReady && isRoot -> Color(0xFF064E3B)
+                isRoot -> Color(0xFF7F1D1D)
+                isShizukuReady -> Color(0xFF0C4A6E)
+                else -> Color(0xFF1E293B)
+            }
+            val privBorder = when {
+                isShizukuReady && isRoot -> Color(0xFF10B981)
+                isRoot -> Color(0xFFEF4444)
+                isShizukuReady -> Color(0xFF38BDF8)
+                else -> Color(0xFFF59E0B)
+            }
+            val privLabel = when {
+                isShizukuUid0 && isRoot -> "Shizuku ROOT#"
+                isShizukuReady && isRoot -> "Shizuku #"
+                isShizukuReady -> "Shizuku"
+                isRoot -> "Root #"
+                shizukuStatus.isBinderAlive -> "ربط Shizuku"
+                else -> "Shizuku OFF"
+            }
+            Surface(
+                color = privBg,
+                border = BorderStroke(1.dp, privBorder.copy(alpha = 0.7f)),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .height(30.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        if (isRoot && !isShizukuReady) {
+                            viewModel.toggleTerminalPrivilegeMode()
+                        } else {
+                            viewModel.activateShizukuInTerminal()
+                        }
+                    }
+                    .testTag("terminal_shizuku_root_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isRoot || isShizukuReady) Icons.Default.Security else Icons.Default.AdminPanelSettings,
+                        contentDescription = "ربط Shizuku وتفعيل الروت",
+                        tint = privBorder,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = privLabel,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFF8FAFC),
+                        maxLines = 1
+                    )
+                }
             }
         }
 
-        TabRow(
-            selectedTabIndex = terminalMode,
-            containerColor = MaterialTheme.colorScheme.surface,
-            contentColor = MaterialTheme.colorScheme.primary,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .padding(bottom = 10.dp)
-        ) {
-            Tab(
-                selected = terminalMode == 0,
-                onClick = { terminalMode = 0 },
-                modifier = Modifier.testTag("terminal_mode_console_tab"),
-                text = {
-                    Text(
-                        text = if (isRtl) "الطرفية التفاعلية" else "Terminal",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            )
-            Tab(
-                selected = terminalMode == 1,
-                onClick = { terminalMode = 1 },
-                modifier = Modifier.testTag("terminal_mode_script_builder_tab"),
-                text = {
-                    Text(
-                        text = if (isRtl) "منشئ السكربتات (سحب وإفلات)" else "Script Builder",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            )
-        }
-
-        if (terminalMode == 1) {
+        if (terminalMode == 2) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                VerboseAnalyticsScreen(
+                    viewModel = viewModel,
+                    appLanguage = appLanguage
+                )
+            }
+        } else if (terminalMode == 1) {
             ScriptBuilderPanel(
                 viewModel = viewModel,
                 appLanguage = appLanguage,
@@ -7107,147 +8328,449 @@ fun TerminalScreen(viewModel: RomViewModel, appLanguage: String) {
                     .weight(1f)
             )
         } else {
-        // Horizontal scrolling short-cut pills
-        Text(
-            text = "حقن أوامر الطرفية السريعة بضغطة واحدة:",
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onBackground,
-            modifier = Modifier.padding(bottom = 6.dp)
-        )
-        
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(bottom = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            shortcutCommands.forEach { (cmd, label) ->
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier.clickable {
-                        viewModel.runTerminalCommand(cmd)
+            // Ultra-compact single-line Linux command & path bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                quickLinuxChips.forEach { (cmd, label, prefillOnly) ->
+                    Surface(
+                        color = Color(0xFF111827),
+                        border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier
+                            .height(24.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable {
+                                if (prefillOnly) {
+                                    commandInput = TextFieldValue(cmd, TextRange(cmd.length))
+                                } else {
+                                    viewModel.runTerminalCommand(cmd)
+                                }
+                            }
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 8.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = when {
+                                    cmd == "shizuku" || cmd == "su" -> Color(0xFF4ADE80)
+                                    cmd == "clear" || cmd == "exit" -> Color(0xFFF87171)
+                                    else -> Color(0xFFCBD5E1)
+                                }
+                            )
+                        }
                     }
-                ) {
-                    Text(
-                        text = label,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
                 }
             }
-        }
 
-        // Terminal Output Screen
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF0C0C0D)),
-            border = BorderStroke(1.dp, Color(0xFF27272A)),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .padding(bottom = 12.dp)
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                // Header window bar
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+            // Enlarged Authentic Linux Terminal Viewport (maximizes vertical screen area)
+            Surface(
+                color = Color(0xFF0A0E14),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (isRoot) Color(0xFF22C55E).copy(alpha = 0.45f) else Color(0xFF1E293B)
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(bottom = 4.dp)
+                    .testTag("terminal_output_viewport")
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // Slim Linux Window Chrome (18dp-22dp tall)
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF11161F))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(modifier = Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(Color(0xFFEF4444)))
-                        Box(modifier = Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(Color(0xFFF59E0B)))
-                        Box(modifier = Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(Color(0xFF10B981)))
-                    }
-                    Text(
-                        text = "terminal - smart-kitchen@android:/$currentDir",
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = Color(0xFF71717A)
-                    )
-                }
-
-                Divider(color = Color(0xFF1E1E21), modifier = Modifier.padding(vertical = 8.dp))
-
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    reverseLayout = false
-                ) {
-                    items(terminalLogs) { log ->
-                        val color = when {
-                            log.contains("smart-kitchen@android:") -> Color(0xFF34D399)
-                            log.startsWith("[+]") -> Color(0xFF34D399)
-                            log.startsWith("[-]") || log.startsWith("sh: ") || log.contains("No such file") -> Color(0xFFF87171)
-                            log.startsWith("[*]") -> Color(0xFF60A5FA)
-                            else -> Color(0xFFF4F4F5)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.size(7.dp).clip(RoundedCornerShape(50)).background(Color(0xFFFF5F56)))
+                            Box(modifier = Modifier.size(7.dp).clip(RoundedCornerShape(50)).background(Color(0xFFFFBD2E)))
+                            Box(modifier = Modifier.size(7.dp).clip(RoundedCornerShape(50)).background(Color(0xFF27C93F)))
+                            Spacer(Modifier.width(4.dp))
+                            val hostUser = when {
+                                isRoot -> "root@linux"
+                                isShizukuReady -> "shizuku@linux"
+                                else -> "user@linux"
+                            }
+                            Text(
+                                text = "$hostUser:$currentDir [bash]",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = Color(0xFF94A3B8),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = when {
+                                    isShizukuReady -> "UID:${shizukuStatus.uid ?: "?"} SHIZUKU"
+                                    isRoot -> "UID:0 ROOT"
+                                    else -> "STANDARD"
+                                },
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = when {
+                                    isShizukuReady -> Color(0xFF38BDF8)
+                                    isRoot -> Color(0xFF4ADE80)
+                                    else -> Color(0xFF64748B)
+                                }
+                            )
+                            Text(
+                                text = "COPY",
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF38BDF8),
+                                modifier = Modifier
+                                    .clickable {
+                                        copyToClipboard(
+                                            text = terminalLogs.joinToString("\n"),
+                                            notice = if (isRtl) "تم نسخ كامل سجل الطرفية" else "Copied terminal output"
+                                        )
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                                    .testTag("terminal_copy_all_button")
+                            )
+                            Text(
+                                text = "CLS",
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFF87171),
+                                modifier = Modifier
+                                    .clickable { viewModel.runTerminalCommand("clear") }
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
+
+                    SelectionContainer(
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            items(terminalLogs) { log ->
+                                val isPromptLine = (log.startsWith("root@linux:") ||
+                                    log.startsWith("shizuku@linux:") ||
+                                    log.startsWith("user@linux:")) &&
+                                    (log.contains(" # ") || log.contains(" $ "))
+
+                                if (isPromptLine) {
+                                    val delim = if (log.contains(" # ")) " # " else " $ "
+                                    val userHostPath = log.substringBefore(delim)
+                                    val cmdText = log.substringAfter(delim)
+                                    val userHost = userHostPath.substringBefore(":")
+                                    val pathPart = userHostPath.substringAfter(":", "/")
+                                    val userColor = if (delim == " # ") Color(0xFFF87171) else Color(0xFF4ADE80)
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .clickable {
+                                                commandInput = TextFieldValue(
+                                                    text = cmdText,
+                                                    selection = TextRange(cmdText.length)
+                                                )
+                                                historyCursor = -1
+                                                Toast.makeText(
+                                                    context,
+                                                    if (isRtl) "تم إدراج الأمر: $cmdText" else "Loaded: $cmdText",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                            .padding(vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = buildAnnotatedString {
+                                                withStyle(SpanStyle(color = userColor, fontWeight = FontWeight.Bold)) {
+                                                    append(userHost)
+                                                }
+                                                withStyle(SpanStyle(color = Color(0xFF94A3B8))) {
+                                                    append(":")
+                                                }
+                                                withStyle(SpanStyle(color = Color(0xFF60A5FA), fontWeight = FontWeight.Bold)) {
+                                                    append(pathPart)
+                                                }
+                                                withStyle(SpanStyle(color = Color(0xFFFBBF24), fontWeight = FontWeight.Bold)) {
+                                                    append(delim)
+                                                }
+                                                withStyle(SpanStyle(color = Color(0xFFF8FAFC))) {
+                                                    append(cmdText)
+                                                }
+                                            },
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 15.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Default.ContentCopy,
+                                            contentDescription = if (isRtl) "نسخ الأمر" else "Copy command",
+                                            tint = Color(0xFF64748B),
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clickable {
+                                                    copyToClipboard(
+                                                        text = cmdText,
+                                                        notice = if (isRtl) "تم نسخ الأمر: $cmdText" else "Copied: $cmdText"
+                                                    )
+                                                }
+                                                .padding(3.dp)
+                                        )
+                                    }
+                                } else {
+                                    val color = when {
+                                        log.startsWith("[+]") || log.startsWith("Linux ") -> Color(0xFF4ADE80)
+                                        log.startsWith("[-]") || log.startsWith("bash:") || log.startsWith("sh:") ||
+                                            log.contains("Permission denied") || log.contains("No such file") -> Color(0xFFF87171)
+                                        log.startsWith("[*]") || log.startsWith("shizuku-bridge:") -> Color(0xFF38BDF8)
+                                        log.startsWith("[!]") -> Color(0xFFFBBF24)
+                                        else -> Color(0xFFD1D5DB)
+                                    }
+                                    Text(
+                                        text = log,
+                                        color = color,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 15.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                copyToClipboard(
+                                                    text = log,
+                                                    notice = if (isRtl) "تم نسخ السطر للحافظة" else "Line copied"
+                                                )
+                                            }
+                                            .padding(vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compact Linux Command Prompt Input Row (with Copy, Paste, History, Execute)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = if (isRoot) Color(0xFF7F1D1D).copy(alpha = 0.55f) else Color(0xFF0F172A),
+                    border = BorderStroke(1.dp, if (isRoot) Color(0xFFEF4444) else Color(0xFF22C55E).copy(alpha = 0.5f)),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.height(42.dp)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 7.dp)
+                    ) {
                         Text(
-                            text = log,
-                            color = color,
-                            fontSize = 11.sp,
+                            text = if (isRoot) "#" else "$",
                             fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(vertical = 1.dp)
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isRoot) Color(0xFFF87171) else Color(0xFF4ADE80)
                         )
                     }
                 }
-            }
-        }
 
-        // Active Command line input with execution
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val promptPrefix = if (isRoot) "#" else "$"
-            
-            Text(
-                text = "$promptPrefix ",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                color = if (isRoot) Color(0xFFEF4444) else MaterialTheme.colorScheme.primary
-            )
+                OutlinedTextField(
+                    value = commandInput,
+                    onValueChange = {
+                        commandInput = it
+                        historyCursor = -1
+                    },
+                    placeholder = {
+                        Text(
+                            text = if (isRtl) "أمر لينكس..." else "linux cmd...",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF64748B)
+                        )
+                    },
+                    textStyle = androidx.compose.ui.text.TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = Color(0xFFF8FAFC)
+                    ),
+                    keyboardOptions = KeyboardOptions(
+                        imeAction = ImeAction.Send,
+                        keyboardType = KeyboardType.Ascii
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            if (commandInput.text.isNotBlank()) {
+                                viewModel.runTerminalCommand(commandInput.text)
+                                commandInput = TextFieldValue("")
+                                historyCursor = -1
+                            }
+                        }
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("terminal_command_input"),
+                    shape = RoundedCornerShape(8.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = Color(0xFF0F172A),
+                        unfocusedContainerColor = Color(0xFF0F172A),
+                        focusedBorderColor = Color(0xFF22C55E),
+                        unfocusedBorderColor = Color(0xFF1E293B),
+                        cursorColor = Color(0xFF4ADE80)
+                    ),
+                    singleLine = true
+                )
 
-            OutlinedTextField(
-                value = commandInput,
-                onValueChange = { commandInput = it },
-                placeholder = { Text("اكتب أي أمر لينكس للحقن الفوري...", fontSize = 11.sp, color = Color.Gray) },
-                textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = Color.White),
-                modifier = Modifier.weight(1f).testTag("terminal_command_input"),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = Color(0xFF18181B),
-                    unfocusedContainerColor = Color(0xFF18181B),
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = Color(0xFF27272A)
-                ),
-                singleLine = true
-            )
-
-            Button(
-                onClick = {
-                    if (commandInput.isNotBlank()) {
-                        viewModel.runTerminalCommand(commandInput)
-                        commandInput = ""
+                // Copy input / last command button
+                Surface(
+                    color = Color(0xFF111827),
+                    border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .size(width = 32.dp, height = 42.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            val selectedText = if (!commandInput.selection.collapsed) {
+                                commandInput.text.substring(
+                                    commandInput.selection.min.coerceIn(0, commandInput.text.length),
+                                    commandInput.selection.max.coerceIn(0, commandInput.text.length)
+                                )
+                            } else {
+                                commandInput.text.ifBlank { commandHistory.lastOrNull().orEmpty() }
+                            }
+                            if (selectedText.isNotBlank()) {
+                                copyToClipboard(
+                                    text = selectedText,
+                                    notice = if (isRtl) "تم نسخ الأمر: $selectedText" else "Copied command"
+                                )
+                            } else {
+                                Toast.makeText(context, if (isRtl) "لا يوجد أمر للنسخ" else "Nothing to copy", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        .testTag("terminal_copy_input_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = if (isRtl) "نسخ الأمر" else "Copy",
+                            tint = Color(0xFF38BDF8),
+                            modifier = Modifier.size(15.dp)
+                        )
                     }
-                },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.height(52.dp).testTag("run_terminal_button"),
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-            ) {
-                Text("تنفيذ ↩️", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+
+                // Paste from clipboard button
+                Surface(
+                    color = Color(0xFF111827),
+                    border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .size(width = 32.dp, height = 42.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { pasteFromClipboardIntoInput() }
+                        .testTag("terminal_paste_input_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.ContentPaste,
+                            contentDescription = if (isRtl) "لصق" else "Paste",
+                            tint = Color(0xFF4ADE80),
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+
+                // Up History button
+                Surface(
+                    color = Color(0xFF111827),
+                    border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .size(width = 32.dp, height = 42.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            if (commandHistory.isNotEmpty()) {
+                                val nextIdx = if (historyCursor == -1) commandHistory.lastIndex else (historyCursor - 1).coerceAtLeast(0)
+                                historyCursor = nextIdx
+                                val histCmd = commandHistory[nextIdx]
+                                commandInput = TextFieldValue(text = histCmd, selection = TextRange(histCmd.length))
+                            }
+                        }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowUp,
+                            contentDescription = "الأمر السابق",
+                            tint = Color(0xFF94A3B8),
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        if (commandInput.text.isNotBlank()) {
+                            viewModel.runTerminalCommand(commandInput.text)
+                            commandInput = TextFieldValue("")
+                            historyCursor = -1
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier
+                        .height(42.dp)
+                        .testTag("run_terminal_button"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF16A34A),
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text(
+                        text = "↩",
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                }
             }
-        }
         }
     }
 }

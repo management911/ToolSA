@@ -45,7 +45,9 @@ data class BinaryViewerState(
     val magicSignature: String = "",
     val extractedStrings: List<ExtractedString> = emptyList(),
     val isLoading: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isWritable: Boolean = false,
+    val isDexFile: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -60,7 +62,9 @@ data class BinaryViewerState(
             magicSignature == other.magicSignature &&
             extractedStrings == other.extractedStrings &&
             isLoading == other.isLoading &&
-            errorMessage == other.errorMessage
+            errorMessage == other.errorMessage &&
+            isWritable == other.isWritable &&
+            isDexFile == other.isDexFile
     }
 
     override fun hashCode(): Int {
@@ -75,6 +79,8 @@ data class BinaryViewerState(
         result = 31 * result + extractedStrings.hashCode()
         result = 31 * result + isLoading.hashCode()
         result = 31 * result + (errorMessage?.hashCode() ?: 0)
+        result = 31 * result + isWritable.hashCode()
+        result = 31 * result + isDexFile.hashCode()
         return result
     }
 }
@@ -87,7 +93,10 @@ fun BinaryReaderDialog(
     onLoadPage: (offset: Long, pageSize: Int) -> Unit,
     onSearchBytes: (query: String, isHexQuery: Boolean) -> Unit,
     onPickFile: () -> Unit,
-    onCopiedNotice: (String) -> Unit
+    onCopiedNotice: (String) -> Unit,
+    onEditBytes: (absoluteOffset: Long, hexOrText: String, isHex: Boolean) -> Unit = { _, _, _ -> },
+    onReplaceAllBytes: (findQuery: String, replaceQuery: String, isHex: Boolean) -> Unit = { _, _, _ -> },
+    onRepairDexChecksum: () -> Unit = {}
 ) {
     val isArabic = appLanguage == "ar"
     val clipboard = LocalClipboardManager.current
@@ -97,6 +106,8 @@ fun BinaryReaderDialog(
         mutableStateOf("0x${state.offset.toString(16).uppercase(Locale.US)}")
     }
     var searchQuery by remember { mutableStateOf("") }
+    var replaceQuery by remember { mutableStateOf("") }
+    var showReplaceBar by remember { mutableStateOf(false) }
     var isHexSearch by remember { mutableStateOf(true) }
     var selectedByteIndex by remember(state.offset, state.bytes) { mutableStateOf<Int?>(null) }
 
@@ -252,6 +263,36 @@ fun BinaryReaderDialog(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
+                    if (state.isWritable) {
+                        Surface(
+                            color = Color(0xFF10B981).copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = if (isArabic) "قابل للتعديل (RW)" else "Writable (RW)",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF059669),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    if (state.isDexFile && state.isWritable) {
+                        AssistChip(
+                            onClick = onRepairDexChecksum,
+                            label = {
+                                Text(
+                                    text = if (isArabic) "إصلاح DEX Checksum" else "Fix DEX Checksum",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Default.Verified, contentDescription = null, modifier = Modifier.size(14.dp))
+                            },
+                            modifier = Modifier.testTag("binary_fix_dex_checksum_btn")
+                        )
+                    }
                 }
 
                 // Display Mode Switcher (Hex+ASCII / Bits 0-1 / Strings)
@@ -391,26 +432,167 @@ fun BinaryReaderDialog(
                     ) {
                         Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
                     }
+                    if (state.isWritable) {
+                        FilterChip(
+                            selected = showReplaceBar,
+                            onClick = { showReplaceBar = !showReplaceBar },
+                            label = { Text(if (isArabic) "استبدال" else "Replace", fontSize = 10.sp) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("binary_toggle_replace_chip")
+                        )
+                    }
                 }
 
-                // Selected byte inspector strip
-                if (selectedByteInfo != null) {
+                // Find & Replace Bar (Hex or Text)
+                if (showReplaceBar && state.isWritable) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = replaceQuery,
+                            onValueChange = { replaceQuery = it },
+                            singleLine = true,
+                            label = { Text(if (isArabic) "استبدال بـ (${if (isHexSearch) "HEX" else "TXT"})" else "Replace with", fontSize = 10.sp) },
+                            placeholder = { Text(if (isHexSearch) "00 00" else "patched", fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
+                            textStyle = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("binary_replace_input")
+                        )
+                        Button(
+                            onClick = { onReplaceAllBytes(searchQuery, replaceQuery, isHexSearch) },
+                            enabled = searchQuery.isNotBlank() && !state.isLoading,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("binary_replace_all_button")
+                        ) {
+                            Text(if (isArabic) "استبدال الكل" else "Replace All", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                // Selected byte inspector & Interactive Hex / Bit Editor
+                if (selectedByteInfo != null && selectedByteIndex != null) {
+                    val idx = selectedByteIndex!!
+                    val currentByte = state.bytes.getOrNull(idx)
+                    val absOffset = state.offset + idx
+
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = selectedByteInfo,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = selectedByteInfo,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.horizontalScroll(rememberScrollState())
+                            )
+
+                            if (state.isWritable && currentByte != null) {
+                                var hexEditValue by remember(absOffset, currentByte) {
+                                    mutableStateOf(BinaryFileReader.byteToHex(currentByte))
+                                }
+                                var editAsHex by remember { mutableStateOf(true) }
+
+                                // 8 Binary Bit Flip Buttons (b7..b0)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (isArabic) "البتات:" else "Bits:",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    val unsigned = currentByte.toInt() and 0xFF
+                                    for (bit in 7 downTo 0) {
+                                        val isSet = ((unsigned ushr bit) and 1) == 1
+                                        FilledTonalButton(
+                                            onClick = {
+                                                val toggled = unsigned xor (1 shl bit)
+                                                val hex = "%02X".format(Locale.US, toggled)
+                                                onEditBytes(absOffset, hex, true)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                            colors = ButtonDefaults.filledTonalButtonColors(
+                                                containerColor = if (isSet) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                                                contentColor = if (isSet) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                                            ),
+                                            modifier = Modifier
+                                                .height(30.dp)
+                                                .testTag("binary_bit_toggle_$bit")
+                                        ) {
+                                            Text(
+                                                text = if (isSet) "1" else "0",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Direct Hex / Multi-byte / ASCII Patch Row
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = hexEditValue,
+                                        onValueChange = { hexEditValue = it },
+                                        singleLine = true,
+                                        label = {
+                                            Text(
+                                                text = if (editAsHex) "HEX (مثل: FF أو 90 00)" else "ASCII / Text",
+                                                fontSize = 10.sp
+                                            )
+                                        },
+                                        textStyle = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.sp
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("binary_byte_edit_input")
+                                    )
+                                    FilterChip(
+                                        selected = editAsHex,
+                                        onClick = { editAsHex = !editAsHex },
+                                        label = { Text(if (editAsHex) "HEX" else "TXT", fontSize = 10.sp) }
+                                    )
+                                    Button(
+                                        onClick = { onEditBytes(absOffset, hexEditValue, editAsHex) },
+                                        enabled = hexEditValue.isNotEmpty() && !state.isLoading,
+                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("binary_apply_patch_button")
+                                    ) {
+                                        Text(if (isArabic) "حفظ البايت" else "Patch", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

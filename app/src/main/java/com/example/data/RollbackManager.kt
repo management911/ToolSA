@@ -41,6 +41,9 @@ data class RollbackOperationResult(
  */
 object RollbackManager {
 
+    @Volatile
+    var shizukuFsApi: ShizukuFileSystemApi? = null
+
     private const val VAULT_DIR_NAME = "rollback_vault"
     private const val KERNEL_BACKUP_DIR_NAME = "kernel_backups"
     private const val META_SUFFIX = ".meta.json"
@@ -99,12 +102,23 @@ object RollbackManager {
             } catch (_: Exception) {
                 false
             }
-        } else if (checkRootAuthorized()) {
-            val cmd = "if [ -f \"$cleanPath\" ]; then cp \"$cleanPath\" \"${destFile.absolutePath}\" && chmod 644 \"${destFile.absolutePath}\"; else exit 1; fi"
-            val (code, _, _) = runSuCommand(cmd)
-            code == 0 && destFile.exists() && destFile.length() > 0L
         } else {
-            false
+            val api = shizukuFsApi
+            if (api != null && (api.isShizukuAuthorized() || api.isSuBinaryPresent())) {
+                val readBytes = api.readFileBytes(cleanPath)
+                if (readBytes != null && readBytes.isNotEmpty()) {
+                    destFile.writeBytes(readBytes)
+                    true
+                } else {
+                    false
+                }
+            } else if (checkRootAuthorized()) {
+                val cmd = "if [ -f \"$cleanPath\" ]; then cp \"$cleanPath\" \"${destFile.absolutePath}\" && chmod 644 \"${destFile.absolutePath}\"; else exit 1; fi"
+                val (code, _, _) = runSuCommand(cmd)
+                code == 0 && destFile.exists() && destFile.length() > 0L
+            } else {
+                false
+            }
         }
 
         if (!copied || !destFile.exists() || destFile.length() == 0L) {
@@ -364,10 +378,39 @@ object RollbackManager {
             }
         }
 
+        val api = shizukuFsApi
+        if (api != null && (api.isShizukuAuthorized() || api.isSuBinaryPresent())) {
+            val bytes = runCatching { backupFile.readBytes() }.getOrNull()
+            if (bytes != null) {
+                val writeRes = api.writeFileBytes(
+                    path = entry.originalTargetPath,
+                    bytes = bytes,
+                    cleanTargetBeforeWrite = true
+                )
+                if (writeRes.success) {
+                    api.chmod(entry.originalTargetPath, 644, recursive = false)
+                    api.runShellCommand(
+                        "restorecon ${DefaultShizukuFileSystemApi.posixQuote(entry.originalTargetPath)} 2>/dev/null || true; sync",
+                        entry.originalTargetPath,
+                        "Rollback Manager"
+                    )
+                    return RollbackOperationResult(
+                        true,
+                        "Restored ${entry.originalTargetPath} via ${writeRes.backend.labelAr} and verified original backup checksum.",
+                        entry
+                    )
+                }
+                return RollbackOperationResult(
+                    false,
+                    "Direct restore failed (${writeRes.backend.labelAr}): ${writeRes.error.ifBlank { "read-only or SELinux" }}. Use Recovery Rollback ZIP."
+                )
+            }
+        }
+
         if (!checkRootAuthorized()) {
             return RollbackOperationResult(
                 false,
-                "Restoring ${entry.originalTargetPath} directly requires authorized root or writable filesystem. Export a Recovery Rollback ZIP for boot-loop recovery."
+                "Restoring ${entry.originalTargetPath} directly requires Shizuku, authorized root, or writable filesystem. Export a Recovery Rollback ZIP for boot-loop recovery."
             )
         }
 
@@ -542,6 +585,10 @@ object RollbackManager {
     }
 
     private fun checkRootAuthorized(): Boolean {
+        val api = shizukuFsApi
+        if (api != null && api.isShizukuAuthorized()) {
+            return true
+        }
         return try {
             val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
             val out = p.inputStream.bufferedReader().readText()
@@ -552,6 +599,11 @@ object RollbackManager {
     }
 
     private fun runSuCommand(command: String): Triple<Int, String, String> {
+        val api = shizukuFsApi
+        if (api != null && (api.isShizukuAuthorized() || api.isSuBinaryPresent())) {
+            val res = api.runShellCommand(command, "/", "Rollback Manager")
+            return Triple(res.exitCode, res.output, res.error)
+        }
         return try {
             val p = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
             val out = p.inputStream.bufferedReader().readText()

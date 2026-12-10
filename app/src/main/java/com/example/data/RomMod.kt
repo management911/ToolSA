@@ -2,6 +2,7 @@ package com.example.data
 
 import androidx.room.Entity
 import androidx.room.ForeignKey
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "rom_mods")
@@ -15,6 +16,7 @@ data class RomMod(
 
 @Entity(
     tableName = "rom_mod_files",
+    indices = [Index(value = ["modId"])],
     foreignKeys = [
         ForeignKey(
             entity = RomMod::class,

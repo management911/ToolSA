@@ -7,7 +7,7 @@ import java.io.File
 data class KernelDashboardInfo(
     val kernelRelease: String = "Unknown",
     val fullProcVersion: String = "Unavailable",
-    val architecture: String = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a",
+    val architecture: String = Build.SUPPORTED_ABIS?.firstOrNull() ?: "arm64-v8a",
     val cpuCores: Int = Runtime.getRuntime().availableProcessors(),
     val activeGovernor: String = "Unavailable",
     val availableGovernors: List<String> = emptyList(),
@@ -41,6 +41,9 @@ data class KernelBackupResult(
 )
 
 object KernelTuner {
+
+    @Volatile
+    var shizukuFsApi: ShizukuFileSystemApi? = null
 
     private const val CPUFREQ_BASE = "/sys/devices/system/cpu/cpu0/cpufreq"
 
@@ -86,7 +89,7 @@ object KernelTuner {
             ?: uname?.let { "${it.sysname} ${it.release} ${it.version} (${it.machine})" }
             ?: "Unavailable"
 
-        val arch = Build.SUPPORTED_ABIS.firstOrNull()
+        val arch = Build.SUPPORTED_ABIS?.firstOrNull()
             ?: uname?.machine
             ?: "arm64-v8a"
 
@@ -334,13 +337,39 @@ object KernelTuner {
     }
 
     private fun checkRootAuthorized(): Boolean {
-        return try {
+        val api = shizukuFsApi
+        if (api != null && api.isShizukuAuthorized()) {
+            val idRes = api.runShellCommand("id", "/sys", "تخصيص الكيرنال (Kernel Tuner)")
+            if (idRes.success) return true
+        }
+        val startMs = System.currentTimeMillis()
+        var exitCode = -1
+        var out = ""
+        var err = ""
+        val authorized = try {
             val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
-            val out = p.inputStream.bufferedReader().readText()
-            p.waitFor() == 0 && out.contains("uid=0")
-        } catch (_: Exception) {
+            out = p.inputStream.bufferedReader().readText()
+            err = p.errorStream.bufferedReader().readText()
+            exitCode = p.waitFor()
+            exitCode == 0 && out.contains("uid=0")
+        } catch (e: Exception) {
+            err = e.localizedMessage ?: "su unavailable"
             false
         }
+        CommandAuditLogger.record(
+            command = "id",
+            executionPath = "/sys",
+            privilege = ExecutionPrivilege.ROOT_SU,
+            executorBinary = "su -c",
+            sourceModule = "تخصيص الكيرنال (Kernel Tuner)",
+            exitCode = exitCode,
+            success = authorized,
+            durationMs = System.currentTimeMillis() - startMs,
+            stdout = out,
+            stderr = err,
+            timestampMillis = startMs
+        )
+        return authorized
     }
 
     private fun readSysFile(path: String, isRooted: Boolean): String? {
@@ -371,7 +400,14 @@ object KernelTuner {
     }
 
     private fun runSuCommand(command: String): Triple<Int, String, String> {
-        return try {
+        val targetPath = CommandAuditLogger.extractTargetPaths(command, "/sys").firstOrNull() ?: "/sys"
+        val api = shizukuFsApi
+        if (api != null && (api.isShizukuAuthorized() || api.isSuBinaryPresent())) {
+            val res = api.runShellCommand(command, targetPath, "تخصيص الكيرنال (Kernel Tuner)")
+            return Triple(res.exitCode, res.output, res.error)
+        }
+        val startMs = System.currentTimeMillis()
+        val res = try {
             val p = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
             val out = p.inputStream.bufferedReader().readText()
             val err = p.errorStream.bufferedReader().readText()
@@ -380,5 +416,19 @@ object KernelTuner {
         } catch (e: Exception) {
             Triple(-1, "", e.localizedMessage ?: "Command failed")
         }
+        CommandAuditLogger.record(
+            command = command,
+            executionPath = targetPath,
+            privilege = ExecutionPrivilege.ROOT_SU,
+            executorBinary = "su -c",
+            sourceModule = "تخصيص الكيرنال (Kernel Tuner)",
+            exitCode = res.first,
+            success = res.first == 0,
+            durationMs = System.currentTimeMillis() - startMs,
+            stdout = res.second,
+            stderr = res.third,
+            timestampMillis = startMs
+        )
+        return res
     }
 }
